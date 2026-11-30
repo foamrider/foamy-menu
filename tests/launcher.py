@@ -29,6 +29,7 @@ if not os.environ.get("FOAMY_HOST_45"):
     _root = os.environ.get("OMARCHY_TEST_ROOT")
     os.environ["FOAMY_HOST_45"] = str(Path(_root) / "shell") if _root else "/usr/share/omarchy/shell"
 sys.path.insert(0, str(KIT / "preview"))
+import compare
 import harness
 import hostenv
 
@@ -142,6 +143,22 @@ def png(width, height, rgb):
     )
 
 
+def png_bands(width, band_height, bands):
+    """A vertical-band PNG (top, middle and bottom colours for crop checks)."""
+    rows = b"".join((b"\0" + bytes(rgb) * width) * band_height for rgb in bands)
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    height = band_height * len(bands)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(rows))
+        + chunk(b"IEND", b"")
+    )
+
+
 def left_running(pids):
     """The listed pids still running (a zombie waiting for its new parent to
     reap it is gone), after up to a second for the kills to land."""
@@ -162,6 +179,35 @@ def left_running(pids):
 def written_logs(logs):
     """A note for each stand-in log that a passing run leaves empty."""
     return "".join(f"; {what}: {log.read_text()!r}" for what, log in logs.items() if log.read_text())
+
+
+def probe_problems(run, curl_args, cover_grab):
+    """Why the probe-only checks failed: cancelled paste pids, curl command
+    lines or the narrow-tall cover's cropped middle band."""
+    notes = []
+    # The cancelled paste's wl-paste ignores TERM; closing the launcher
+    # mid-read must still end it.
+    paste_pids = [
+        line.split("FOAMY PASTE PID ", 1)[1].strip() for line in run.log.splitlines() if "FOAMY PASTE PID " in line
+    ]
+    paste_left = left_running(paste_pids) if paste_pids else ["no paste was cancelled"]
+    if paste_left:
+        notes.append(f"; a cancelled paste left wl-paste running: {paste_left!r}")
+        stop(paste_left, run.base)
+    # The rates and suggestion probes ran curl: 2 rate and 3 suggestion fetches.
+    calls = curl_args.read_text().splitlines()
+    leaked = [line for line in calls if any(part in line for part in ("://", "127.0.0.1", "pasta", "?q="))]
+    if len(calls) < 4 or leaked:
+        notes.append(f"; curl command lines: {len(calls)} calls, with the URL or query: {leaked!r}")
+    try:
+        width, height, rows = compare.read_png(cover_grab)
+        mid_x = width // 2
+        samples = [rows[y][mid_x][:3] for y in (4, height // 2, height - 5)]
+        if not all(r < 80 and g > 140 and b < 110 for r, g, b in samples):
+            notes.append(f"; tall cover did not crop to its green middle band: {samples!r}")
+    except (OSError, ValueError, IndexError) as error:
+        notes.append(f"; tall cover grab: {error}")
+    return "".join(notes)
 
 
 def stop(pids, base):
@@ -408,9 +454,13 @@ EOF
     (stubs / "omarchy-launch-tui").chmod(0o755)
     (stubs / "omarchy-launch-browser").write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$FOAMY_BROWSER_FILE"\n')
     (stubs / "omarchy-launch-browser").chmod(0o755)
+    # Neither the plugin nor a stand-in may look up `python3` on PATH (a mise
+    # shim exits 1 under an isolated HOME).
+    (stubs / "python3").write_text("#!/bin/sh\nexit 1\n")
+    (stubs / "python3").chmod(0o755)
     # No shell facade offscreen, so settings save through `omarchy bar set`:
     # this stand-in writes the value into the test shell.json entry.
-    (stubs / "omarchy").write_text("""#!/usr/bin/env python3
+    (stubs / "omarchy").write_text(f"""#!{sys.executable}
 import json, os, sys
 args = sys.argv[1:]
 if args[:2] != ["bar", "set"] or len(args) < 5:
@@ -480,6 +530,9 @@ with open(path, "w") as f:
     run.env.update(
         {"FOAMY_FETCH_URL": fixture_url, "FOAMY_FETCH_CACHE": str(fetch_cache), "CURL_CA_BUNDLE": str(fixture_cert)}
     )
+    tall_cover = run.base / "tall-cover.png"
+    tall_cover.write_bytes(png_bands(300, 4000, ((220, 40, 40), (40, 180, 80), (40, 80, 220))))
+    cover_grab = run.base / "tall-cover-grab.png"
     run.env.update(
         {
             "FOAMY_TEST_WIDTH": str(width),
@@ -490,6 +543,8 @@ with open(path, "w") as f:
             "FOAMY_TEST_NATIVE": "1" if native else "0",
             "FOAMY_TEST_PROBES": "1" if probes else "0",
             "FOAMY_TEST_ICON": icon,
+            "FOAMY_TALL_COVER": str(tall_cover),
+            "FOAMY_TALL_COVER_GRAB": str(cover_grab),
         }
     )
     if shots:
@@ -524,22 +579,10 @@ with open(path, "w") as f:
         result += f"; hung scope/guard processes: listed {listed!r}, still running {left!r}"
         stop(left, run.base)
     if probes:
-        # The cancelled paste's wl-paste ignores TERM; closing the launcher
-        # mid-read must still end it.
-        paste_pids = [
-            line.split("FOAMY PASTE PID ", 1)[1].strip() for line in run.log.splitlines() if "FOAMY PASTE PID " in line
-        ]
-        paste_left = left_running(paste_pids) if paste_pids else ["no paste was cancelled"]
-        if paste_left:
+        probe_notes = probe_problems(run, curl_args, cover_grab)
+        if probe_notes:
             run.ok = False
-            result += f"; a cancelled paste left wl-paste running: {paste_left!r}"
-            stop(paste_left, run.base)
-        # The rates and suggestion probes ran curl: 2 rate and 3 suggestion fetches.
-        calls = curl_args.read_text().splitlines()
-        leaked = [line for line in calls if any(part in line for part in ("://", "127.0.0.1", "pasta", "?q="))]
-        if len(calls) < 4 or leaked:
-            run.ok = False
-            result += f"; curl command lines: {len(calls)} calls, with the URL or query: {leaked!r}"
+            result += probe_notes
     written = written_logs(
         {"a power command ran": system_log, "a fetch went to a URL outside the fixture server": curl_refused}
     )

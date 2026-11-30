@@ -56,6 +56,17 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::SystemTime;
 
+#[cfg(test)]
+thread_local! {
+    static READS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    #[cfg(test)]
+    READS.with(|reads| reads.borrow_mut().push(path.to_path_buf()));
+    read_file_limited(path, limit)
+}
+
 /// Bytes per text KeyValues file (libraryfolders.vdf, app manifests).
 pub(crate) const MAX_VDF_BYTES: u64 = 1024 * 1024;
 /// Bytes read from app manifests across all libraries. Manifests that give
@@ -265,8 +276,7 @@ pub(crate) fn libraries(root: &Path) -> Vec<PathBuf> {
     let mut out = vec![root.to_path_buf()];
     let mut seen: HashSet<PathBuf> = HashSet::new();
     seen.insert(fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
-    let Ok(data) = read_file_limited(&root.join("steamapps/libraryfolders.vdf"), MAX_VDF_BYTES)
-    else {
+    let Ok(data) = read_limited(&root.join("steamapps/libraryfolders.vdf"), MAX_VDF_BYTES) else {
         return out;
     };
     let Some(top) = parse_text(&data) else {
@@ -322,7 +332,7 @@ pub(crate) fn manifests(library: &Path, budget: &mut u64) -> impl Iterator<Item 
 /// `(appid, name)` of one app manifest when it gives an installed app.
 fn manifest(appid: u32, path: &Path, budget: &mut u64) -> Option<(u32, String)> {
     let limit = MAX_VDF_BYTES.min(*budget);
-    let data = match read_file_limited(path, limit) {
+    let data = match read_limited(path, limit) {
         Ok(data) => data,
         Err(error) => {
             // InvalidData is the over-limit refusal, after limit + 1 bytes
@@ -742,6 +752,7 @@ fn parse_binary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
@@ -750,12 +761,18 @@ mod tests {
     impl Root {
         fn new() -> Root {
             static N: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
+            let base =
+                fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+            let path = base.join(format!(
                 "foamy-menu-steam-{}-{}",
                 std::process::id(),
                 N.fetch_add(1, Ordering::Relaxed)
             ));
-            fs::create_dir_all(path.join("steamapps")).unwrap();
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(path.join("steamapps"))
+                .unwrap();
             Root(path)
         }
 
@@ -1044,9 +1061,20 @@ mod tests {
         assert_eq!(text.lines().count(), 2);
     }
 
+    fn reads_during<T>(f: impl FnOnce() -> T) -> (T, HashSet<PathBuf>) {
+        READS.with(|reads| reads.borrow_mut().clear());
+        let out = f();
+        let seen = READS.with(|reads| reads.borrow_mut().drain(..).collect());
+        (out, seen)
+    }
+
     #[test]
     fn no_manifest_is_read_once_max_games_apps_are_found() {
         let root = Root::new();
+        assert_eq!(
+            fs::metadata(&root.0).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         let lib = root.0.join("lib2");
         root.write(
             "steamapps/libraryfolders.vdf",
@@ -1060,36 +1088,24 @@ mod tests {
             root.manifest("", appid, "Game");
         }
         root.manifest("lib2", last + 2, "Later");
-        // Reading a file moves its access time on from the epoch (relatime
-        // still updates an access time older than the modification time);
-        // listing the folder does not.
         let manifest = |dir: &str, appid: u32| {
             root.0
                 .join(format!("{dir}steamapps/appmanifest_{appid}.acf"))
         };
-        let watched = [
-            manifest("", last),
-            manifest("", last + 1),
-            manifest("lib2/", last + 2),
-        ];
-        for path in &watched {
-            File::options()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_times(fs::FileTimes::new().set_accessed(SystemTime::UNIX_EPOCH))
-                .unwrap();
-        }
-        let games = list(&root.0).unwrap();
+        let (games, reads) = reads_during(|| list(&root.0).unwrap());
         assert_eq!(games.len(), MAX_GAMES);
-        let read =
-            |path: &Path| fs::metadata(path).unwrap().accessed().unwrap() != SystemTime::UNIX_EPOCH;
         assert!(
-            read(&watched[0]),
-            "the temporary file system must record access times"
+            reads.contains(&manifest("", last)),
+            "the last manifest kept"
         );
-        assert!(!read(&watched[1]), "the manifest after the limit");
-        assert!(!read(&watched[2]), "a manifest of the next library");
+        assert!(
+            !reads.contains(&manifest("", last + 1)),
+            "the manifest after the limit"
+        );
+        assert!(
+            !reads.contains(&manifest("lib2/", last + 2)),
+            "a manifest of the next library"
+        );
     }
 
     #[test]
@@ -1117,33 +1133,24 @@ mod tests {
         let later = 2 + rejected;
         root.manifest("", later, "Later");
         root.manifest("lib2", later + 1, "Next library");
-        let watched = [
-            root.0.join("steamapps/appmanifest_1.acf"),
-            root.0.join(format!("steamapps/appmanifest_{later}.acf")),
-            lib.join(format!("steamapps/appmanifest_{}.acf", later + 1)),
-        ];
-        for path in &watched {
-            File::options()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_times(fs::FileTimes::new().set_accessed(SystemTime::UNIX_EPOCH))
-                .unwrap();
-        }
-        let result = list(&root.0);
-        let read =
-            |path: &Path| fs::metadata(path).unwrap().accessed().unwrap() != SystemTime::UNIX_EPOCH;
+        let (result, reads) = reads_during(|| list(&root.0));
         assert!(
-            read(&watched[0]),
-            "the temporary file system must record access times"
+            reads.contains(&root.0.join("steamapps/appmanifest_1.acf")),
+            "the first manifest"
         );
         assert_eq!(
             result.unwrap_err().to_string(),
             "app manifests hold more than 64 MiB; not listing part of the games",
             "a listing that reaches the budget fails"
         );
-        assert!(!read(&watched[1]), "the manifest after the budget");
-        assert!(!read(&watched[2]), "a manifest of the next library");
+        assert!(
+            !reads.contains(&root.0.join(format!("steamapps/appmanifest_{later}.acf"))),
+            "the manifest after the budget"
+        );
+        assert!(
+            !reads.contains(&lib.join(format!("steamapps/appmanifest_{}.acf", later + 1))),
+            "a manifest of the next library"
+        );
     }
 
     #[test]

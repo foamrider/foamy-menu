@@ -53,6 +53,17 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+#[cfg(test)]
+thread_local! {
+    static READS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    #[cfg(test)]
+    READS.with(|reads| reads.borrow_mut().push(path.to_path_buf()));
+    read_file_limited(path, limit)
+}
+
 /// Include nesting below the main config (ssh's READCONF_MAX_DEPTH).
 pub(crate) const MAX_DEPTH: usize = 16;
 /// Config files read in one listing.
@@ -187,7 +198,7 @@ impl Walker<'_> {
         // not a regular file) is not read again for every Include naming it.
         self.visited.insert(real.clone());
         let limit = MAX_FILE_BYTES.min(self.bytes_left);
-        let data = match read_file_limited(&real, limit) {
+        let data = match read_limited(&real, limit) {
             Ok(data) => data,
             Err(error) => {
                 // InvalidData is the over-limit refusal, after limit + 1
@@ -667,6 +678,7 @@ fn in_class(class: &str, c: char) -> bool {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Home(PathBuf);
@@ -674,12 +686,18 @@ mod tests {
     impl Home {
         fn new() -> Home {
             static N: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
+            let base =
+                fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+            let path = base.join(format!(
                 "foamy-menu-ssh-{}-{}",
                 std::process::id(),
                 N.fetch_add(1, Ordering::Relaxed)
             ));
-            fs::create_dir_all(path.join(".ssh")).unwrap();
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(path.join(".ssh"))
+                .unwrap();
             Home(path)
         }
 
@@ -843,8 +861,13 @@ mod tests {
         resize(&last.0, last.1 + 1);
         assert_eq!(home.listing(), Err(Limit::Bytes));
         resize(&last.0, last.1);
-        home.write(&format!(".ssh/part{parts}"), "Host late\n");
-        assert_eq!(home.listing(), Err(Limit::Bytes));
+        let late = home.write(&format!(".ssh/part{parts}"), "Host late\n");
+        let (result, reads) = reads_during(|| home.listing());
+        assert_eq!(result, Err(Limit::Bytes));
+        assert!(
+            !reads.contains(&late),
+            "no byte of the file after the budget is read"
+        );
         // Include arguments: one file naming the same missing file over and over.
         let home = Home::new();
         let many = "Include nothing-here\n".repeat(MAX_INCLUDE_PATTERNS);
@@ -874,11 +897,22 @@ mod tests {
         assert_eq!(home.listing(), Err(Limit::Hosts));
     }
 
+    fn reads_during<T>(f: impl FnOnce() -> T) -> (T, Vec<PathBuf>) {
+        READS.with(|reads| reads.borrow_mut().clear());
+        let out = f();
+        let seen = READS.with(|reads| std::mem::take(&mut *reads.borrow_mut()));
+        (out, seen)
+    }
+
     #[test]
     fn a_file_over_the_size_cap_is_read_once_and_counted() {
         let home = Home::new();
+        assert_eq!(
+            fs::metadata(&home.0).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         let big = "#".repeat(MAX_FILE_BYTES as usize + 1);
-        home.write(".ssh/big", &big);
+        let big_path = home.write(".ssh/big", &big);
         // However many Includes name it, it is one of the MAX_FILES files:
         // with the config, it leaves room for MAX_FILES - 2 more.
         for i in 0..MAX_FILES - 2 {
@@ -888,7 +922,13 @@ mod tests {
             ".ssh/config",
             "Include big\nInclude big\nInclude big\nInclude many/*\n",
         );
-        assert_eq!(home.list().lines().count(), MAX_FILES - 2);
+        let (listed, reads) = reads_during(|| home.list());
+        assert_eq!(listed.lines().count(), MAX_FILES - 2);
+        assert_eq!(
+            reads.iter().filter(|&p| p == &big_path).count(),
+            1,
+            "an oversized file is opened only once"
+        );
         // The bytes read from rejected files count toward MAX_TOTAL_BYTES:
         // eight of them use it up, so the listing fails and the file after
         // them is not read.
@@ -902,24 +942,13 @@ mod tests {
             ".ssh/config",
             &format!("Host early\n{config}Include late\n"),
         );
-        // Reading a file moves its access time on from the epoch (relatime
-        // still updates an access time older than the modification time).
-        let epoch = std::time::SystemTime::UNIX_EPOCH;
-        for path in [&top, &late] {
-            fs::File::options()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_times(fs::FileTimes::new().set_accessed(epoch))
-                .unwrap();
-        }
-        assert_eq!(home.listing(), Err(Limit::Bytes));
-        let read = |path: &Path| fs::metadata(path).unwrap().accessed().unwrap() != epoch;
+        let (result, reads) = reads_during(|| home.listing());
+        assert_eq!(result, Err(Limit::Bytes));
+        assert!(reads.contains(&top), "the main config is read");
         assert!(
-            read(&top),
-            "the temporary file system must record access times"
+            !reads.contains(&late),
+            "no byte of the file after the budget is read"
         );
-        assert!(!read(&late), "no byte of the file after the budget is read");
     }
 
     #[test]

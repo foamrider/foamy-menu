@@ -5,6 +5,7 @@ import qs.Commons
 import qs.Commons as Commons
 import "plugin" as Foamy
 import "plugin/services" as FoamyServices
+import "plugin/ui" as FoamyUi
 import "plugin/core/Fetch.js" as Fetch
 import "plugin/core/Scopes.js" as Scopes
 import "plugin/kit"
@@ -386,6 +387,26 @@ ShellRoot {
     property var said: []
     onMessage: function (level, text, metadata) {
       guardProbe.said = guardProbe.said.concat([text])
+    }
+  }
+  property bool coverGrabbing: false
+  property bool coverGrabbed: false
+  Loader {
+    id: coverProbe
+    parent: test.view ? test.view.cardItem : null
+    active: false
+    sourceComponent: FoamyUi.AppCell {
+      index: 0
+      width: 120
+      height: 220
+      title: "Tall Cover"
+      iconName: ""
+      favorite: false
+      image: ""
+      cover: Quickshell.env("FOAMY_TALL_COVER")
+      fallbackIcon: "steam"
+      covers: true
+      look: test.view.look
     }
   }
   Timer {
@@ -964,11 +985,28 @@ ShellRoot {
       case 37:
         menu.open('{"menu":"root"}')
         view.popToRoot()
+        coverProbe.active = true
         test.clipboardMode("unicode")
         break
       case 38:
-        if (test.waitFor(clipboardFixture.done && launcher.opened))
+        if (test.waitFor(clipboardFixture.done && launcher.opened && (test.coverGrabbed || (!!coverProbe.item && coverProbe.item.coverStatus === Image.Ready))))
           break
+        if (!test.coverGrabbed) {
+          if (!test.coverGrabbing) {
+            test.coverGrabbing = true
+            var coverImg = test.findItem(function (node) {
+              return node.sourceSize !== undefined && String(node.source).indexOf("tall-cover.png") >= 0
+            }, coverProbe.item)
+            test.check(!!coverImg && coverImg.sourceSize.width > 0 && coverImg.sourceSize.height > 0 && coverImg.implicitWidth > 0 && coverImg.implicitWidth <= coverImg.sourceSize.width && coverImg.implicitHeight <= coverImg.sourceSize.height, "a narrow tall cover decodes within sourceSize: " + (coverImg ? coverImg.implicitWidth + "x" + coverImg.implicitHeight + " vs " + coverImg.sourceSize : "missing"))
+            coverImg.parent.parent.grabToImage(function (grab) {
+              test.check(grab.saveToFile(Quickshell.env("FOAMY_TALL_COVER_GRAB")), "save tall cover grab")
+              coverProbe.active = false
+              test.coverGrabbed = true
+            })
+          }
+          test.stage--
+          break
+        }
         test.paste()
         test.check(view.query === "", "paste waits for the bounded read")
         break

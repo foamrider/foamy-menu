@@ -45,7 +45,7 @@ Item {
   readonly property string iconSource: cell.image && !cell.imageFailed ? (Scopes.imageUrl(cell.image) || cell.iconUrl(cell.image)) : cell.iconUrl(cell.iconName || cell.fallbackIcon)
   // Cover art is cropped to the cell; without one (or when it fails to
   // load), the icon sits on the tile.
-  readonly property bool hasCover: cell.cover.length > 0 && coverImage.status !== Image.Error
+  readonly property bool hasCover: cell.cover.length > 0 && coverImage.status !== Image.Error && (coverImage.status !== Image.Ready || (coverImage.implicitWidth > 0 && coverImage.implicitHeight > 0))
   readonly property int coverStatus: coverImage.status
 
   Image {
@@ -119,10 +119,18 @@ Item {
 
       Image {
         id: coverImage
-        anchors.fill: parent
-        source: cell.covers ? Scopes.imageUrl(cell.cover) : ""
-        sourceSize.width: Math.ceil(coverBox.width * 2)
-        fillMode: Image.PreserveAspectCrop
+        // Qt Quick decodes PreserveAspectCrop and PreserveAspectFit with
+        // KeepAspectRatioByExpanding, leaving one axis unbounded on extreme
+        // aspect ratios. Default Stretch decodes inside sourceSize with
+        // KeepAspectRatio; sizing the item to cover coverBox crops inside the
+        // clipped parent without distorting the image.
+        readonly property real coverScale: coverImage.implicitWidth > 0 && coverImage.implicitHeight > 0 ? Math.max(coverBox.width / coverImage.implicitWidth, coverBox.height / coverImage.implicitHeight) : 1
+        anchors.centerIn: parent
+        width: coverImage.implicitWidth * coverImage.coverScale
+        height: coverImage.implicitHeight * coverImage.coverScale
+        source: cell.covers && coverBox.width > 0 && coverBox.height > 0 ? Scopes.imageUrl(cell.cover) : ""
+        sourceSize.width: Math.max(1, Math.ceil(coverBox.width * 2))
+        sourceSize.height: Math.max(1, Math.ceil(coverBox.height * 2))
         asynchronous: true
         smooth: true
         mipmap: true
