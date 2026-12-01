@@ -320,6 +320,11 @@ def run_case(host, theme, width, language, shots, native=True, probes=False, ico
     )
     shell_config = home / ".config/omarchy/shell.json"
     shell_config.parent.mkdir(parents=True, exist_ok=True)
+    extensions = shell_config.parent / "extensions"
+    extensions.mkdir(exist_ok=True)
+    (extensions / "omarchy-menu.jsonc").write_text(
+        json.dumps({"setup.shortcut": {"label": "Old shortcut", "target": "install"}})
+    )
     shell_config.write_text(
         json.dumps(
             {

@@ -254,6 +254,10 @@ ShellRoot {
       })
   }
   FileView {
+    id: menuExtension
+    path: Quickshell.env("HOME") + "/.config/omarchy/extensions/omarchy-menu.jsonc"
+  }
+  FileView {
     id: browsed
     path: Quickshell.env("FOAMY_BROWSER_FILE")
     printErrors: false
@@ -1432,6 +1436,33 @@ ShellRoot {
         test.asked = ""
         break
       case 66:
+        view.popToRoot()
+        view.request({
+          id: "omarchy:setup",
+          action: "open"
+        })
+        test.select("omarchy:setup.shortcut")
+        key(Qt.Key_K, Qt.ControlModifier)
+        test.check(view.actionPanelOpen && view.selectedRow.title === "Old shortcut", "Actions holds the selected shortcut")
+        menuExtension.setText(JSON.stringify({
+          "setup.shortcut": {
+            label: "New shortcut",
+            target: "update"
+          }
+        }))
+        break
+      case 67:
+        if (test.waitFor(backend.candidatesById["omarchy:setup.shortcut"]?.target === "update"))
+          break
+        key(Qt.Key_Return)
+        test.check(!view.actionPanelOpen && view.view.menuId === "setup" && view.toast && view.toast.style === "failure" && view.toast.title.indexOf("omarchy:setup.shortcut") >= 0, "Enter refuses the held shortcut after its target changes")
+        test.check(view.selectedRow && view.selectedRow.title === "New shortcut", "the launcher offers the updated shortcut after refusal")
+        test.capture("updated-shortcut", function () {
+          key(Qt.Key_Return)
+          test.check(view.view.menuId === "update", "Enter on the refreshed shortcut opens its new target")
+        })
+        break
+      case 68:
         menu.close()
         test.check(!menu.opened, "close dismisses either view")
         var rejected = false

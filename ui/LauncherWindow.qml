@@ -98,6 +98,15 @@ OverlayWindow {
   property bool aboutOpen: false
   property var aboutRows: []
   property var alert: null
+  readonly property bool selectionHeld: window.actionPanelOpen || window.alert !== null
+  property int heldRevision: 0
+
+  onSelectionHeldChanged: {
+    if (window.selectionHeld)
+      window.heldRevision = window.backend.candidatesRevision
+    else if (window.shown && window.heldRevision !== window.backend.candidatesRevision)
+      window.rebuild(false)
+  }
 
   // Navigation bindings (ref 04 §2.8): emacs moves with Ctrl+N (Ctrl+P is the
   // dropdown); vim-motions with Ctrl+J/K, which moves the action panel to
@@ -467,13 +476,15 @@ OverlayWindow {
       return
     if (index !== undefined && index >= 0)
       window.select(index)
-    if (!window.selectedRow)
+    // Closing Actions can refresh the rows. Dispatch the row the user saw.
+    const row = window.selectedRow
+    if (!row)
       return
     window.actionPanelOpen = false
     window.request({
-      id: window.selectedRow.itemId,
+      id: row.itemId,
       action: actionId,
-      shownMenuIdentity: window.selectedRow.shownMenuIdentity,
+      shownMenuIdentity: row.shownMenuIdentity,
       query: window.query
     })
   }
@@ -1207,7 +1218,7 @@ OverlayWindow {
         window.showToast("failure", data.error)
     }
     function onCandidatesRevisionChanged() {
-      if (window.shown && !window.actionPanelOpen && !window.alert)
+      if (window.shown && !window.selectionHeld)
         window.rebuild(false)
     }
     // Exchange rates or zone offsets arrived: re-evaluate a calculation on screen.
