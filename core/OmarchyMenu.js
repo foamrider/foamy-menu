@@ -232,22 +232,35 @@ function shellQuote(value) {
   return "'" + String(value === undefined || value === null ? "" : value).replace(/'/g, "'\\''") + "'"
 }
 
+// Each filter copies at most 128 KiB and uses one more byte to distinguish
+// exact-limit success from overflow, even without a newline or with NULs.
+var limitOutput = '/usr/bin/head -c 131072 && /usr/bin/cmp -s -n 1 - /dev/null'
+
+function providerScript(current, list) {
+  // Limit raw rows before bash reads a whole line and propagate producer
+  // failures even when a later pipeline stage exits successfully.
+  return 'set -o pipefail; limit_output() { ' + limitOutput + '; }; '
+    + 'current=$(' + current + ' 2>/dev/null | limit_output) || exit 1; '
+    + list + ' 2>/dev/null | limit_output | while IFS= read -r row || [[ -n $row ]]; do '
+    + "[[ -z $row ]] && continue; printf '%s\\t%s\\t%s\\n' \"$row\" \"$row\" \"$current\"; done"
+}
+
 // The provider lists the launcher runs itself, by the name a menu file
 // gives. No prototype, so a name such as "constructor" or "toString" is no
 // provider here, as any other name without a list (the stock menu gets it).
 var PROVIDERS = Object.assign(Object.create(null), {
   "kernels": {
-    script: "current=$(omarchy-kernel get 2>/dev/null); omarchy-kernel list 2>/dev/null | while read -r k; do [[ -z $k ]] && continue; printf '%s\\t%s\\t%s\\n' \"$k\" \"$k\" \"$current\"; done",
+    script: providerScript("omarchy-kernel get", "omarchy-kernel list"),
     icon: "\uf17c",
     actionFor: function(value) { return "omarchy-kernel set " + shellQuote(value) }
   },
   "fonts": {
-    script: "current=$(omarchy-font-current 2>/dev/null); omarchy-font-list 2>/dev/null | while read -r f; do [[ -z $f ]] && continue; printf '%s\\t%s\\t%s\\n' \"$f\" \"$f\" \"$current\"; done",
+    script: providerScript("omarchy-font-current", "omarchy-font-list"),
     icon: "\uf031",
     actionFor: function(value) { return "omarchy-font-set " + shellQuote(value) }
   },
   "power-profiles": {
-    script: "current=$(powerprofilesctl get 2>/dev/null); omarchy-powerprofiles-list 2>/dev/null | while read -r p; do [[ -z $p ]] && continue; printf '%s\\t%s\\t%s\\n' \"$p\" \"$p\" \"$current\"; done",
+    script: providerScript("powerprofilesctl get", "omarchy-powerprofiles-list"),
     icon: "\u{f040b}",
     actionFor: function(value) { return "omarchy-powerprofiles-set autodetect " + shellQuote(value) }
   }
@@ -289,6 +302,7 @@ function summonAction(action) {
 
 if (typeof module !== "undefined") {
   module.exports = {
+    limitOutput: limitOutput,
     stripJsonc: stripJsonc,
     parse: parse,
     buildTree: buildTree,

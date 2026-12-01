@@ -25,32 +25,72 @@ Item {
 
   property string _lastWritten: ""
 
-  function update(mutator) {
+  property string _pendingText: ""
+  property bool _dirty: false
+  property string writeError: ""
+
+  function update(mutator, durable) {
+    if (durable)
+      store.settleWriter()
     if (!store.loaded || store.readOnly)
       return false
     var next = JSON.parse(JSON.stringify(store.doc))
     var result = mutator(next)
-    store.doc = result === undefined ? next : result
-    saveTimer.restart()
+    next = result === undefined ? next : result
+    // RPC actions return synchronously. Publish their new document only
+    // after the atomic write succeeds. Background history can still batch.
+    if (durable && !store.writeText(Migrate.serialize(next), true))
+      return false
+    store.doc = next
+    store._dirty = !durable
+    if (durable)
+      saveTimer.stop()
+    else
+      saveTimer.restart()
     store.changed()
     return true
   }
 
   function flush() {
-    if (!saveTimer.running)
-      return
     saveTimer.stop()
-    store.write()
+    store.settleWriter()
+    if (store._dirty && store.loaded && !store.readOnly)
+      return store.writeText(Migrate.serialize(store.doc), true)
+    return !store.writeError
   }
 
   function write() {
-    if (!store.loaded || store.readOnly)
-      return
-    var text = Migrate.serialize(store.doc)
-    if (text === store._lastWritten)
-      return
-    store._lastWritten = text
+    store.settleWriter()
+    if (store.loaded && !store.readOnly)
+      store.writeText(Migrate.serialize(store.doc), false)
+  }
+
+  function settleWriter() {
+    // Settle the previous writer before assigning another document to it.
+    if (store._pendingText)
+      file.waitForJob()
+    // FileView remembers even a failed setText(). Read disk again so an
+    // identical retry starts a fresh write.
+    if (store.writeError) {
+      file.reload()
+      file.waitForJob()
+    }
+  }
+
+  function writeText(text, durable) {
+    if (text === store._lastWritten) {
+      store._dirty = false
+      store.writeError = ""
+      return true
+    }
+    // Later updates can mark the document dirty again while this write runs.
+    store._dirty = false
+    store._pendingText = text
+    store.writeError = ""
     file.setText(text)
+    if (durable)
+      file.waitForJob()
+    return !store.writeError && (!durable || store._lastWritten === text)
   }
 
   // A file the store cannot use stays as it is and the store goes
@@ -155,6 +195,8 @@ Item {
       })
 
     store._lastWritten = String(text || "")
+    store._dirty = false
+    store.writeError = ""
     store.doc = result.doc
     store.loaded = true
     if (result.changed)
@@ -184,8 +226,16 @@ Item {
       else
         store.fail("cannot read " + store.path + ": " + FileViewError.toString(error), ["file cannot be read", []])
     }
+    onSaved: {
+      store._lastWritten = store._pendingText
+      store._pendingText = ""
+      store.writeError = ""
+    }
     onSaveFailed: function (error) {
-      store.message("error", "cannot write " + store.path + ": " + FileViewError.toString(error), null)
+      store._pendingText = ""
+      store._dirty = true
+      store.writeError = "cannot write " + store.path + ": " + FileViewError.toString(error)
+      store.message("error", store.writeError, null)
     }
   }
 }

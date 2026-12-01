@@ -390,6 +390,11 @@ ShellRoot {
     blockLoading: true
     printErrors: false
   }
+  FileView {
+    id: diskSettings
+    path: Quickshell.env("FOAMY_STORE_DB") + "/settings.json"
+    blockAllReads: true
+  }
   // Another program replaces calculator.json, as a save does.
   Process {
     id: calculatorWriter
@@ -404,8 +409,24 @@ ShellRoot {
       return backend.ready
     }, 15000, function (ok) {
       test.check(ok, "the backend is ready with an unreadable calculator.json and no general settings in settings.json")
-      test.stores()
+      makeReadOnly.running = true
     })
+  }
+  Process {
+    id: makeReadOnly
+    command: ["chmod", "0500", Quickshell.env("FOAMY_STORE_DB")]
+    onExited: {
+      var failed = test.call("settings.updateGeneralSettings", {uiZoom: 1.5})
+      test.check(!failed.ok && failed.error.indexOf("settings.json") >= 0, "an atomic write failure is returned to the caller: " + JSON.stringify(failed))
+      var health = test.call("system.healthDatabase")
+      test.check(health.ok && health.data.settings.error.indexOf("settings.json") >= 0, "health reports the failed write")
+      makeWritable.running = true
+    }
+  }
+  Process {
+    id: makeWritable
+    command: ["chmod", "0700", Quickshell.env("FOAMY_STORE_DB")]
+    onExited: test.stores()
   }
   function stores() {
     var general = test.call("settings.getGeneralSettings")
@@ -414,6 +435,8 @@ ShellRoot {
       uiZoom: 1.5
     })
     test.check(zoom.ok && zoom.data.uiZoom === 1.5, "the zoom is saved: " + JSON.stringify(zoom))
+    diskSettings.reload()
+    test.check((JSON.parse(diskSettings.text()).general || {}).uiZoom === 1.5, "reopening settings after the identical retry reads the saved zoom")
     var history = test.call("calculator.historyGetAll")
     test.check(history.ok && Array.isArray(history.data) && history.data.length === 0, "calculator history is empty: " + JSON.stringify(history))
     var health = test.call("system.healthDatabase")
@@ -637,6 +660,7 @@ def backend_run(harness):
     run.env["FOAMY_BROWSER_FILE"] = str(run.base / "browsed")
     fetched = run.base / "fetched"
     run.env["FOAMY_CURL_FILE"] = str(fetched)
+    run.env["FOAMY_STORE_DB"] = str(db)
     run.env["FOAMY_CALCULATOR_FILE"] = str(db / "calculator.json")
     run.env["FOAMY_CALCULATOR_TEXT"] = CALCULATOR
     run.run(timeout=60)

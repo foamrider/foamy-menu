@@ -158,7 +158,7 @@ Item {
   }
 
   function bounded(argv) {
-    return ["timeout", "--signal=KILL", source.commandTimeout].concat(argv)
+    return ["timeout", "--signal=KILL", source.commandTimeout, "bash", "-o", "pipefail", "-c", '"$@" | { ' + OmarchyMenu.limitOutput + '; }', "foamy-menu"].concat(argv)
   }
 
   function providerMenus() {

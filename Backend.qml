@@ -788,11 +788,13 @@ Item {
   // newer build or cannot be used) fails the action with the reason, so no
   // success is shown for a change that was not saved.
   function change(store, mutator) {
-    if (store.update(mutator))
+    if (store.update(mutator, true))
       return
     var file = store.path.slice(store.path.lastIndexOf("/") + 1)
     if (!store.loaded)
       throw new Error(backend.tr("%1 is not loaded yet", [file]))
+    if (store.writeError)
+      throw new Error(backend.tr("Could not save %1", [file]))
     if (!store.lastError)
       throw new Error(backend.tr("%1 is from a newer version and is read-only", [file]))
     // The store's short reason, in the user's language, so a short toast
@@ -1067,21 +1069,21 @@ Item {
           settings: {
             loaded: settingsStore.loaded,
             readOnly: settingsStore.readOnly,
-            error: settingsStore.lastError
+            error: settingsStore.lastError || settingsStore.writeError
           },
           frecency: {
             loaded: frecencyStore.loaded,
             readOnly: frecencyStore.readOnly,
-            error: frecencyStore.lastError
+            error: frecencyStore.lastError || frecencyStore.writeError
           },
           calculator: {
             loaded: calculatorStore.loaded,
             readOnly: calculatorStore.readOnly,
-            error: calculatorStore.lastError
+            error: calculatorStore.lastError || calculatorStore.writeError
           },
           loaded: settingsStore.loaded,
           readOnly: settingsStore.readOnly,
-          error: settingsStore.lastError
+          error: settingsStore.lastError || settingsStore.writeError
         }
       },
       info: function () {

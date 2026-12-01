@@ -110,7 +110,7 @@ test("startup can use the legacy fallback, then imports OEM once and compiles ev
   assert.equal(fileURLToPath(url), source.omarchyPath + "/shell/plugins/menu/MenuModel.js")
   assert.equal(parent, source)
   assert.equal(name, "OmarchyGuardCompiler")
-  assert.deepEqual(Array.from(guardProc.command), ["timeout", "--signal=KILL", "10s", "bash", "-lc", "stock-1"])
+  assert.deepEqual(Array.from(guardProc.command).slice(-3), ["bash", "-lc", "stock-1"])
   assert.equal(guardProc.requestTree, source.tree)
   assert.deepEqual(Array.from(guardProc.expectedGuards), ["probe:w", "probe:c", "probe:d", "other:w"])
   h.exit(0)
@@ -120,7 +120,7 @@ test("startup can use the legacy fallback, then imports OEM once and compiles ev
   assert.equal(h.imports.length, 1)
   assert.equal(calls.length, 2)
   assert.equal(calls[1].probe.when, "fresh-custom-check")
-  assert.equal(guardProc.command[5], "stock-2")
+  assert.equal(guardProc.command.at(-1), "stock-2")
 })
 
 test("OEM input preserves legacy ID filtering and uses own keys even for prototype names", () => {
@@ -143,11 +143,11 @@ test("missing OEM import falls back without retrying each refresh", () => {
   const h = harness(() => { throw new Error("No MenuModel.js on this Omarchy") })
   h.start()
   assert.equal(h.source.guardCompiler, null)
-  assert.equal(h.guardProc.command[5], OmarchyMenu.guardScript(h.source.tree))
+  assert.equal(h.guardProc.command.at(-1), OmarchyMenu.guardScript(h.source.tree))
   h.exit(0)
   h.source.refresh()
   assert.equal(h.imports.length, 1)
-  assert.equal(h.guardProc.command[5], OmarchyMenu.guardScript(h.source.tree))
+  assert.equal(h.guardProc.command.at(-1), OmarchyMenu.guardScript(h.source.tree))
   h.destroy()
 })
 
@@ -160,7 +160,7 @@ test("throwing or non-string OEM compilers are destroyed once and use unchanged 
       destroy() { destroyed++ }
     }))
     h.start()
-    assert.equal(h.guardProc.command[5], OmarchyMenu.guardScript(h.source.tree))
+    assert.equal(h.guardProc.command.at(-1), OmarchyMenu.guardScript(h.source.tree))
     assert.equal(h.source.guardCompiler, null)
     h.exit(0)
     h.source.refresh()
@@ -248,7 +248,7 @@ test("a hung guard batch and its background groups end at the deadline", (t) => 
     h.source.commandTimeout = "2s"
     h.start()
     const [cmd, ...args] = h.guardProc.command
-    assert.deepEqual([cmd, ...args.slice(0, 4)], ["timeout", "--signal=KILL", "2s", "bash", "-lc"], name)
+    assert.deepEqual([cmd, ...args.slice(0, 2)], ["timeout", "--signal=KILL", "2s"], name)
     // A group still running holds stdout open, so spawnSync would wait for
     // it until its own 15 s limit.
     const result = spawnSync(cmd, args, { encoding: "utf8", timeout: 15000, env: { PATH: process.env.PATH, HOME: dir, PIDS: pids } })
@@ -347,7 +347,7 @@ function providerHarness() {
   // Every start of a list, in order.
   Object.defineProperty(providerProc, "running", {
     get() { return this._running || false },
-    set(value) { if (value && !this._running) this.starts.push(Array.from(this.command)); this._running = value }
+    set(value) { if (value && !this._running) this.starts.push(Array.from(this.command).slice(-3)); this._running = value }
   })
   const exited = block("onExited: function (exitCode, exitStatus)", 4, "id: providerProc")
   const runningChanged = handler("onRunningChanged", "id: providerProc")
@@ -371,7 +371,7 @@ function providerHarness() {
   }
 }
 
-const bash = (script) => ["timeout", "--signal=KILL", "10s", "bash", "-lc", script]
+const bash = (script) => ["bash", "-lc", script]
 
 test("provider lists run one at a time under the deadline and publish together", () => {
   const h = providerHarness()
@@ -482,7 +482,7 @@ test("a tree rebuilt while lists run lists the current tree's provider menus", (
     assert.equal(h.providerProc.starts.length, 1, name)
     for (const start of h.providerProc.starts) {
       if (!h.providerProc.running) break
-      h.end(0, 0, outputs[start[5]])
+      h.end(0, 0, outputs[start.at(-1)])
     }
     assert.deepEqual(h.providerProc.starts.slice(1), later.map((spec) => bash(spec.script)), name)
     assert.equal(h.providerProc.running, false, name)
@@ -714,4 +714,25 @@ ShellRoot {
   assert.match(output, /OMACAST_GUARD_PROBE:OK/)
   assert.doesNotMatch(output, /OMACAST_GUARD_PROBE:FAIL/)
   assert.deepEqual(hostCommands(), [])
+})
+
+test("command output stops at the byte limit and an unfinished oversized row fails", () => {
+  const {source} = harness()
+  for (const [size, ok] of [[131072, true], [131073, false], [1048576, false]]) {
+    const [cmd, ...args] = source.bounded(["head", "-c", String(size), "/dev/zero"])
+    const result = spawnSync(cmd, args)
+    assert.ifError(result.error)
+    assert.equal(result.status === 0, ok, String(size))
+    assert.equal(result.stdout.length, Math.min(131072, size))
+  }
+})
+
+test("a partial producer failure rejects each provider list", () => {
+  for (const spec of Object.values(OmarchyMenu.PROVIDERS)) {
+    const fakes = 'omarchy-kernel() { if [[ $1 == get ]]; then echo linux; else echo partial; return 1; fi; }; '
+      + 'omarchy-powerprofiles-list() { echo partial; return 1; }; omarchy-font-list() { echo partial; return 1; }; '
+      + 'omarchy-font-current() { echo font; }; powerprofilesctl() { echo balanced; }; '
+    const result = spawnSync("bash", ["-c", fakes + spec.script])
+    assert.notEqual(result.status, 0, spec.icon)
+  }
 })
