@@ -94,6 +94,31 @@ test("kernel rows obey the menu visibility guard and remain searchable when visi
   assert.ok(!hidden.some(c => c.menuId.startsWith("update.kernel")))
 })
 
+test("an action from a replaced provider cannot run before the delayed index refresh", () => {
+  const menuId = "update.kernel"
+  const treeFor = provider => OmarchyMenu.buildTree(OmarchyMenu.parse(JSON.stringify({ [menuId]: { provider } })).items, [])
+  const withRow = (tree, provider, output) => RootSearch.menuCandidates(tree, {}, {
+    [menuId]: OmarchyMenu.providerItems(menuId, provider, output)
+  }, deps)
+  const row = "linux\tlinux\tlinux\n"
+  const original = withRow(treeFor("kernels"), "kernels", row)
+  const picked = original.find(c => c.kind === "omarchy-action")
+  for (const nextRows of ["", row]) {
+    let index = original
+    const commands = []
+    const backend = {
+      decorated: id => index.find(c => c.id === id),
+      rebuildCandidates: () => { index = withRow(treeFor("fonts"), "fonts", nextRows) },
+      recordVisit() {},
+      runShell: command => commands.push(command)
+    }
+    const rebuildTimer = { running: true, stop() { this.running = false } }
+    const perform = backendFunction("performAction", "data", vm.createContext({ backend, rebuildTimer, RootSearch }))
+    assert.throws(() => perform({ id: picked.id }), /Unknown command/)
+    assert.deepEqual(commands, [])
+  }
+})
+
 // Each provider's script runs in bash against fake host commands: list
 // prints two values (one with a space), current names one of them, and set
 // prints all its arguments NUL-separated so the test sees each one exactly.

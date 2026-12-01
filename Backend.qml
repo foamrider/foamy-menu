@@ -872,6 +872,15 @@ Item {
     var action = String(data && data.action || "open")
     var query = String(data && data.query || "").trim()
     var candidate = backend.decorated(id)
+    // Recheck a visible command if its catalog changed before activation.
+    if (candidate && candidate.kind === "omarchy-action" && rebuildTimer.running) {
+      const previousAction = candidate.action
+      rebuildTimer.stop()
+      backend.rebuildCandidates()
+      candidate = backend.decorated(id)
+      if (candidate && (candidate.kind !== "omarchy-action" || candidate.action !== previousAction))
+        candidate = null
+    }
     if (!candidate)
       throw new Error("Unknown command " + id)
 
