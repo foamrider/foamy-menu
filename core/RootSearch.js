@@ -109,11 +109,14 @@ function findAppWindow(clients, keys) {
 
 function menuCandidate(tree, item, guards, deps) {
   var crumbs = deps.OmarchyMenu.breadcrumb(tree, item.id)
+  var target = item.kind === "link" ? tree.items[item.target] : null
   var keywords = item.aliases.map(words).filter(function(k) { return k })
   if (item.title && item.title !== item.label) keywords.push(item.title)
   if (item.description) keywords.push(item.description)
   return {
     id: "omarchy:" + item.id,
+    // A row ID survives catalog edits. Capture what its actions dispatch while this tree is current.
+    menuIdentity: JSON.stringify([item.kind, item.action, item.target, item.provider, item.parent, target && target.kind, target && target.provider]),
     type: "command",
     kind: item.kind === "action" ? "omarchy-action" : (item.kind === "link" ? "omarchy-link" : "omarchy-menu"),
     title: item.label,

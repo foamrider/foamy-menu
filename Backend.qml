@@ -872,19 +872,14 @@ Item {
     var action = String(data && data.action || "open")
     var query = String(data && data.query || "").trim()
     var candidate = backend.decorated(id)
-    // Recheck a visible command if its catalog changed before activation.
-    if (candidate && candidate.kind === "omarchy-action" && rebuildTimer.running) {
-      const previousAction = candidate.action
+    // The Actions panel keeps the displayed row. An ID-only caller uses the indexed row.
+    const shownIdentity = data && data.shownMenuIdentity !== undefined ? data.shownMenuIdentity : (candidate && candidate.menuIdentity || "")
+    if (candidate && candidate.menuIdentity && rebuildTimer.running) {
       rebuildTimer.stop()
       backend.rebuildCandidates()
       candidate = backend.decorated(id)
-      if (candidate && (candidate.kind !== "omarchy-action" || candidate.action !== previousAction))
-        candidate = null
     }
-    // The Actions panel can keep its selection across a completed rebuild.
-    if (data && data.shownCommand !== undefined && data.shownCommand !== (candidate && candidate.kind === "omarchy-action" ? candidate.action : ""))
-      candidate = null
-    if (!candidate)
+    if (!candidate || shownIdentity !== (candidate.menuIdentity || ""))
       throw new Error("Unknown command " + id)
 
     if (candidate.kind === "setting")

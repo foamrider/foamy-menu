@@ -21,19 +21,42 @@ function backendFunction(name, params, context, source = backendSource) {
   return vm.runInContext("(" + source.slice(start, end) + ")", context)
 }
 
+const launcher = fs.readFileSync(path.join(__dirname, "../ui/LauncherWindow.qml"), "utf8")
+
 function harness(tree) {
+  const menuSource = { tree }
+  const rebuildTimer = { running: false, stop() { this.running = false } }
+  const commands = []
   const summons = []
   const visits = []
-  const candidates = RootSearch.menuCandidates(tree, {}, {}, deps)
+  let candidates = RootSearch.menuCandidates(tree, {}, {}, deps)
   const backend = {
     decorated: id => candidates.find(c => c.id === id),
+    rebuildCandidates: () => { candidates = RootSearch.menuCandidates(menuSource.tree, {}, {}, deps) },
+    runShell: command => commands.push(command),
     recordVisit: (id, query) => visits.push({ id, query }),
     summonPlugin: (id, payload) => summons.push({ id, payload: JSON.parse(payload) })
   }
-  const context = vm.createContext({ backend, menuSource: { tree }, OmarchyMenu })
+  const context = vm.createContext({ backend, menuSource, rebuildTimer, OmarchyMenu, RootSearch })
   backend.openMenu = backendFunction("openMenu", "item", context)
   const perform = backendFunction("performAction", "data", context)
-  return { summons, visits, open: id => JSON.parse(JSON.stringify(perform({ id }))) }
+  function select(id) {
+    let result
+    const window = { actionPanelOpen: true, t: text => text, request: data => { result = perform(data) } }
+    context.window = window
+    window.selectedRow = backendFunction("rowData", "c, kind", context, launcher)(backend.decorated(id), "item")
+    const activate = backendFunction("perform", "actionId, index", context, launcher)
+    return () => {
+      activate("open")
+      return result
+    }
+  }
+  function changeTree(next, pending) {
+    menuSource.tree = next
+    if (pending) rebuildTimer.running = true
+    else backend.rebuildCandidates()
+  }
+  return { summons, visits, commands, select, changeTree, open: id => JSON.parse(JSON.stringify(perform({ id }))) }
 }
 
 // The selected rows of the supported Omarchy release.
@@ -119,24 +142,48 @@ test("an action from a replaced provider cannot run before the delayed index ref
   }
 })
 
-test("the open Actions panel cannot run a different provider command with the same row ID", () => {
-  const launcher = fs.readFileSync(path.join(__dirname, "../ui/LauncherWindow.qml"), "utf8")
-  const commands = []
-  const backend = { decorated: () => current, recordVisit() {}, runShell: command => commands.push(command) }
-  const window = { actionPanelOpen: true, t: text => text }
-  const ctx = vm.createContext({ backend, window, rebuildTimer: { running: false }, RootSearch })
-  window.request = backendFunction("performAction", "data", ctx)
-  const display = backendFunction("rowData", "c, kind", ctx, launcher)
-  const activate = backendFunction("perform", "actionId, index", ctx, launcher)
-  const id = "omarchy:update.kernel.linux"
-  let current = { id, kind: "omarchy-action", title: "linux", action: "omarchy-kernel set 'linux'" }
-  window.selectedRow = display(current, "item")
-  current = { ...current, action: "omarchy-font-set 'linux'" }
-  assert.throws(() => activate("open"), /Unknown command/)
-  assert.deepEqual(commands, [])
-  window.selectedRow = display(current, "item")
-  activate("open")
-  assert.deepEqual(commands, ["omarchy-font-set 'linux'"])
+function menuTree(item, target = {}) {
+  const entries = { first: target, second: {} }
+  if (item) entries.pick = item
+  return OmarchyMenu.buildTree(OmarchyMenu.parse(JSON.stringify(entries)).items, [])
+}
+
+for (const pending of [true, false]) {
+  for (const [name, before, after, target] of [
+    ["removed menu", {}, null],
+    ["removed link", { target: "first" }, null],
+    ["removed action", { action: "first" }, null],
+    ["menu replaced by link", {}, { target: "first" }],
+    ["link replaced by action", { target: "first" }, { action: "first" }],
+    ["new link target", { target: "first" }, { target: "second" }],
+    ["new menu provider", {}, { provider: "languages" }],
+    ["new target menu provider", { target: "first" }, { target: "first" }, { provider: "languages" }],
+    ["new action command", { action: "first" }, { action: "second" }],
+    ["Apps action replaced by a shell command", { action: "first", provider: "apps" }, { action: "first" }]
+  ]) {
+    test((pending ? "pending rebuild" : "open Actions panel") + " refuses " + name, () => {
+      const id = "omarchy:pick"
+      const h = harness(menuTree(before))
+      const activate = pending ? () => h.open(id) : h.select(id)
+      h.changeTree(menuTree(after, target), pending)
+      assert.throws(activate, /Unknown command/)
+      assert.deepEqual(h.visits, [])
+      assert.deepEqual(h.summons, [])
+      assert.deepEqual(h.commands, [])
+    })
+  }
+}
+
+test("current Actions panel rows run their command or open their menu across a rebuild", () => {
+  for (const [item, menuId] of [[{}, "pick"], [{ target: "first" }, "first"], [{ action: "current" }, ""]]) {
+    const h = harness(menuTree(item))
+    const activate = h.select("omarchy:pick")
+    h.changeTree(menuTree({ ...item, label: "Updated label" }), true)
+    const result = activate()
+    if (menuId) assert.equal(result.push.menuId, menuId)
+    else assert.deepEqual(h.commands, ["current"])
+    assert.deepEqual(h.visits, [{ id: "omarchy:pick", query: "" }])
+  }
 })
 
 // Each provider's script runs in bash against fake host commands: list
