@@ -881,6 +881,9 @@ Item {
       if (candidate && (candidate.kind !== "omarchy-action" || candidate.action !== previousAction))
         candidate = null
     }
+    // The Actions panel can keep its selection across a completed rebuild.
+    if (data && data.shownCommand !== undefined && data.shownCommand !== (candidate && candidate.kind === "omarchy-action" ? candidate.action : ""))
+      candidate = null
     if (!candidate)
       throw new Error("Unknown command " + id)
 

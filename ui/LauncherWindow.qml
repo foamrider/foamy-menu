@@ -350,6 +350,7 @@ OverlayWindow {
     return {
       rowKind: kind,
       itemId: String(c.id || ""),
+      shownCommand: c.kind === "omarchy-action" ? String(c.action) : "",
       title: String(c.title || ""),
       subtitle: String(c.subtitle || ""),
       glyph: String(c.glyph || ""),
@@ -472,6 +473,7 @@ OverlayWindow {
     window.request({
       id: window.selectedRow.itemId,
       action: actionId,
+      shownCommand: window.selectedRow.shownCommand,
       query: window.query
     })
   }

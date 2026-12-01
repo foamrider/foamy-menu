@@ -13,12 +13,12 @@ const Frecency = require("../core/Frecency.js")
 const deps = { OmarchyMenu, Ranker, Frecency }
 const backendSource = fs.readFileSync(path.join(__dirname, "../Backend.qml"), "utf8")
 
-function backendFunction(name, params, context) {
+function backendFunction(name, params, context, source = backendSource) {
   const signature = "function " + name + "(" + params + ")"
-  const start = backendSource.indexOf(signature)
+  const start = source.indexOf(signature)
   assert.ok(start >= 0, signature)
-  const end = backendSource.indexOf("\n  }", start) + 4
-  return vm.runInContext("(" + backendSource.slice(start, end) + ")", context)
+  const end = source.indexOf("\n  }", start) + 4
+  return vm.runInContext("(" + source.slice(start, end) + ")", context)
 }
 
 function harness(tree) {
@@ -117,6 +117,26 @@ test("an action from a replaced provider cannot run before the delayed index ref
     assert.throws(() => perform({ id: picked.id }), /Unknown command/)
     assert.deepEqual(commands, [])
   }
+})
+
+test("the open Actions panel cannot run a different provider command with the same row ID", () => {
+  const launcher = fs.readFileSync(path.join(__dirname, "../ui/LauncherWindow.qml"), "utf8")
+  const commands = []
+  const backend = { decorated: () => current, recordVisit() {}, runShell: command => commands.push(command) }
+  const window = { actionPanelOpen: true, t: text => text }
+  const ctx = vm.createContext({ backend, window, rebuildTimer: { running: false }, RootSearch })
+  window.request = backendFunction("performAction", "data", ctx)
+  const display = backendFunction("rowData", "c, kind", ctx, launcher)
+  const activate = backendFunction("perform", "actionId, index", ctx, launcher)
+  const id = "omarchy:update.kernel.linux"
+  let current = { id, kind: "omarchy-action", title: "linux", action: "omarchy-kernel set 'linux'" }
+  window.selectedRow = display(current, "item")
+  current = { ...current, action: "omarchy-font-set 'linux'" }
+  assert.throws(() => activate("open"), /Unknown command/)
+  assert.deepEqual(commands, [])
+  window.selectedRow = display(current, "item")
+  activate("open")
+  assert.deepEqual(commands, ["omarchy-font-set 'linux'"])
 })
 
 // Each provider's script runs in bash against fake host commands: list
