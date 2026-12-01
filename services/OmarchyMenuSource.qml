@@ -133,7 +133,17 @@ Item {
   }
 
   function rebuild() {
-    source.tree = OmarchyMenu.buildTree(OmarchyMenu.applyCatalog(source.defaultItems, source.catalog), source.userItems)
+    var tree = OmarchyMenu.buildTree(OmarchyMenu.applyCatalog(source.defaultItems, source.catalog), source.userItems)
+    // Only the provider that produced a row can keep its action during a refresh.
+    var kept = Object.create(null)
+    for (let id in source.providerItems) {
+      const before = source.tree.items[id]
+      const after = tree.items[id]
+      if (before && after && before.provider === after.provider)
+        kept[id] = source.providerItems[id]
+    }
+    source.providerItems = kept
+    source.tree = tree
     source.revision++
     source.refresh()
   }
@@ -224,7 +234,7 @@ Item {
     if (menuId === "")
       return
     providerProc.menuId = ""
-    var item = source.tree.items[menuId]
+    var item = source.providerTree.items[menuId]
     if (item) {
       var next = ({})
       for (var k in source.pendingProviderItems)

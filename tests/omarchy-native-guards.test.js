@@ -340,7 +340,7 @@ function providerHarness() {
   }
   const providerProc = { running: false, menuId: "", collected: "", command: [], starts: [] }
   const context = vm.createContext({ source, guardProc: { running: true }, providerProc, OmarchyMenu })
-  for (const name of ["providerMenus", "requeueProviders", "startNextProvider", "finishProvider", "bounded", "refresh"]) {
+  for (const name of ["rebuild", "providerMenus", "requeueProviders", "startNextProvider", "finishProvider", "bounded", "refresh"]) {
     vm.runInContext(method(name), context)
     source[name] = context[name]
   }
@@ -372,6 +372,25 @@ function providerHarness() {
 }
 
 const bash = (script) => ["bash", "-lc", script]
+
+test("switching a kernel menu to fonts drops kernel actions immediately and after a failed refresh", () => {
+  const h = providerHarness()
+  const id = "update.kernel"
+  h.source.defaultItems = OmarchyMenu.parse(JSON.stringify({ [id]: { provider: "kernels" } })).items
+  h.source.rebuild()
+  h.end(0, 0, "linux\tlinux\tlinux\n")
+  const actions = () => Array.from(h.source.providerItems[id] || [], row => row.action)
+  assert.deepEqual(actions(), ["omarchy-kernel set 'linux'"])
+
+  h.source.refresh()
+  h.source.userItems = OmarchyMenu.parse(JSON.stringify({ [id]: { provider: "fonts" } })).items
+  h.source.rebuild()
+  assert.deepEqual(actions(), [], "the old action disappears as soon as the menu changes")
+  h.end(0, 0, "linux-lts\tlinux-lts\tlinux-lts\n")
+  assert.deepEqual(h.providerProc.starts.at(-1), bash(OmarchyMenu.PROVIDERS.fonts.script))
+  h.end(1, 0)
+  assert.deepEqual(actions(), [], "a failed font list cannot bring back kernel actions")
+})
 
 test("provider lists run one at a time under the deadline and publish together", () => {
   const h = providerHarness()
