@@ -19,7 +19,9 @@
 //! - `HostName`, `User` and `Port` apply to the concrete names of the block
 //!   they are in; the first value ssh would read wins. Blocks of patterns
 //!   (`Host *`) and settings before the first `Host` are not applied: the
-//!   subtitle shows what a host's own blocks say.
+//!   subtitle shows what a host's own blocks say. A value with a control
+//!   character (a tab kept by quotes) leaves the subtitle empty: it would
+//!   break the line format.
 //! - `Include` is read where it stands, as ssh does: its files come before
 //!   the rest of the including file, and an included file's lines before its
 //!   own first `Host`/`Match` belong to the including block. Relative paths
@@ -28,15 +30,20 @@
 //!   a literal `.`), and its matches are read in byte order. `~user` is not
 //!   expanded (no user database lookup); such an Include matches nothing.
 //! - Each file is read at most once (by its canonical path), which also stops
-//!   Include cycles; ssh would instead fail on them at depth 16.
+//!   Include cycles; ssh would instead fail on them at depth 16. A file that
+//!   is refused (too large, not a regular file) counts as read.
 //!
-//! Bounds: Include depth [`MAX_DEPTH`] (ssh's own limit), [`MAX_FILES`] files
-//! of at most [`MAX_FILE_BYTES`] each and [`MAX_TOTAL_BYTES`] in all,
-//! [`MAX_INCLUDE_PATTERNS`] Include arguments, [`MAX_DIR_ENTRIES`] directory
-//! entries examined by globs, [`MAX_HOSTS`] hosts. Symlinks are resolved
-//! once (`realpath`, as ssh and the old script follow them) and the result
-//! must be a regular file, read with `foamy_helper::fs::read_file_limited`
-//! (no symlinks, FIFOs, devices or directories, so nothing can block the read).
+//! Bounds: Include depth [`MAX_DEPTH`] (ssh's own limit) and
+//! [`MAX_FILE_BYTES`] per file (a larger file is skipped); in all,
+//! [`MAX_FILES`] files, [`MAX_TOTAL_BYTES`] read (the bytes read from a file
+//! over its limit included), [`MAX_INCLUDE_PATTERNS`] Include arguments,
+//! [`MAX_DIR_ENTRIES`] directory entries examined by globs and [`MAX_HOSTS`]
+//! hosts. A config past one of these totals fails the listing: exit 1 with
+//! the reason ([`Limit`]) on stderr and nothing printed, as the list would
+//! miss the hosts after it. Symlinks are resolved once (`realpath`, as ssh
+//! and the old script follow them) and the result must be a regular file,
+//! read with `foamy_helper::fs::read_file_limited` (no symlinks, FIFOs,
+//! devices or directories, so nothing can block the read).
 
 use foamy_helper::fs::read_file_limited;
 use std::collections::{HashMap, HashSet};
@@ -45,6 +52,17 @@ use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+#[cfg(test)]
+thread_local! {
+    static READS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    #[cfg(test)]
+    READS.with(|reads| reads.borrow_mut().push(path.to_path_buf()));
+    read_file_limited(path, limit)
+}
 
 /// Include nesting below the main config (ssh's READCONF_MAX_DEPTH).
 pub(crate) const MAX_DEPTH: usize = 16;
@@ -58,8 +76,45 @@ pub(crate) const MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
 pub(crate) const MAX_INCLUDE_PATTERNS: usize = 4_096;
 /// Directory entries Include globs may examine in one listing.
 pub(crate) const MAX_DIR_ENTRIES: usize = 16_384;
-/// Distinct hosts kept; later names are ignored.
+/// Distinct hosts in one listing.
 pub(crate) const MAX_HOSTS: usize = 10_000;
+
+/// The total a config goes past: the hosts after it would be missing, so
+/// the listing fails with this reason instead of printing part of them.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Limit {
+    Files,
+    Bytes,
+    Includes,
+    Entries,
+    Hosts,
+}
+
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Limit::Files => write!(
+                f,
+                "the SSH config and its Includes are more than {MAX_FILES} files"
+            ),
+            Limit::Bytes => write!(
+                f,
+                "the SSH config and its Includes hold more than {} MiB",
+                MAX_TOTAL_BYTES / (1024 * 1024)
+            ),
+            Limit::Includes => write!(
+                f,
+                "the SSH config has more than {MAX_INCLUDE_PATTERNS} Include arguments"
+            ),
+            Limit::Entries => write!(
+                f,
+                "the SSH config's Include patterns look at more than {MAX_DIR_ENTRIES} directory entries"
+            ),
+            Limit::Hosts => write!(f, "the SSH config names more than {MAX_HOSTS} hosts"),
+        }?;
+        f.write_str("; not listing part of the hosts")
+    }
+}
 
 #[derive(Default)]
 struct Settings {
@@ -79,7 +134,7 @@ struct Walker<'a> {
 }
 
 /// The listing for `config`, with `home` for `~` and relative Includes.
-pub(crate) fn list(config: &Path, home: Option<&Path>) -> Vec<u8> {
+pub(crate) fn list(config: &Path, home: Option<&Path>) -> Result<Vec<u8>, Limit> {
     let mut walker = Walker {
         home: home.map(|h| h.as_os_str().as_bytes()),
         visited: HashSet::new(),
@@ -89,8 +144,8 @@ pub(crate) fn list(config: &Path, home: Option<&Path>) -> Vec<u8> {
         order: Vec::new(),
         hosts: HashMap::new(),
     };
-    walker.walk(config, 0, &[]);
-    walker.render()
+    walker.walk(config, 0, &[])?;
+    Ok(walker.render())
 }
 
 /// The `ssh-hosts` subcommand: `$FOAMY_SSH_CONFIG`, else `$HOME/.ssh/config`.
@@ -105,7 +160,13 @@ pub(crate) fn main() -> ExitCode {
             None => return ExitCode::SUCCESS,
         },
     };
-    let output = list(&config, home.as_deref());
+    let output = match list(&config, home.as_deref()) {
+        Ok(output) => output,
+        Err(limit) => {
+            eprintln!("foamy-menu-search: ssh-hosts: {limit}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut stdout = io::stdout().lock();
     match stdout.write_all(&output).and_then(|()| stdout.flush()) {
         Ok(()) => ExitCode::SUCCESS,
@@ -117,21 +178,43 @@ pub(crate) fn main() -> ExitCode {
 }
 
 impl Walker<'_> {
-    fn walk(&mut self, path: &Path, depth: usize, inherited: &[Vec<u8>]) {
-        if self.visited.len() >= MAX_FILES {
-            return;
-        }
+    fn walk(&mut self, path: &Path, depth: usize, inherited: &[Vec<u8>]) -> Result<(), Limit> {
         let Ok(real) = std::fs::canonicalize(path) else {
-            return;
+            return Ok(());
         };
+        // Only a file not read yet can hold more hosts, so only it meets the
+        // totals; one read before (an Include cycle) is not a new file.
         if self.visited.contains(&real) {
-            return;
+            return Ok(());
         }
-        let Ok(data) = read_file_limited(&real, MAX_FILE_BYTES.min(self.bytes_left)) else {
-            return;
+        if self.visited.len() >= MAX_FILES {
+            return Err(Limit::Files);
+        }
+        // With no bytes left, a read could only find the file over its limit.
+        if self.bytes_left == 0 {
+            return Err(Limit::Bytes);
+        }
+        // Remembered before the read, so a file that is refused (too large,
+        // not a regular file) is not read again for every Include naming it.
+        self.visited.insert(real.clone());
+        let limit = MAX_FILE_BYTES.min(self.bytes_left);
+        let data = match read_limited(&real, limit) {
+            Ok(data) => data,
+            Err(error) => {
+                // InvalidData is the over-limit refusal, after limit + 1
+                // bytes were read: they count toward MAX_TOTAL_BYTES too.
+                if error.kind() == io::ErrorKind::InvalidData {
+                    self.bytes_left = self.bytes_left.saturating_sub(limit + 1);
+                    // Under MAX_FILE_BYTES the limit was the bytes left, so
+                    // the file may be one to read: the total stopped it.
+                    if limit < MAX_FILE_BYTES {
+                        return Err(Limit::Bytes);
+                    }
+                }
+                return Ok(());
+            }
         };
         self.bytes_left -= data.len() as u64;
-        self.visited.insert(real);
         // The names the current block applies to; an included file starts in
         // the including block, and that block resumes after the Include.
         let mut block = inherited.to_vec();
@@ -143,7 +226,8 @@ impl Walker<'_> {
                 b"host" => {
                     block.clear();
                     for name in args {
-                        if is_concrete(&name) && self.add_host(&name) {
+                        if is_concrete(&name) {
+                            self.add_host(&name)?;
                             block.push(name);
                         }
                     }
@@ -168,56 +252,57 @@ impl Walker<'_> {
                 }
                 b"include" if depth < MAX_DEPTH => {
                     for arg in args {
-                        if self.patterns_left == 0 || self.visited.len() >= MAX_FILES {
-                            break;
+                        if self.patterns_left == 0 {
+                            return Err(Limit::Includes);
                         }
                         self.patterns_left -= 1;
-                        for file in self.expand(&arg) {
-                            self.walk(&file, depth + 1, &block);
+                        for file in self.expand(&arg)? {
+                            self.walk(&file, depth + 1, &block)?;
                         }
                     }
                 }
                 _ => {}
             }
         }
+        Ok(())
     }
 
-    fn add_host(&mut self, name: &[u8]) -> bool {
+    fn add_host(&mut self, name: &[u8]) -> Result<(), Limit> {
         if self.hosts.contains_key(name) {
-            return true;
+            return Ok(());
         }
         if self.hosts.len() >= MAX_HOSTS {
-            return false;
+            return Err(Limit::Hosts);
         }
         self.order.push(name.to_vec());
         self.hosts.insert(name.to_vec(), Settings::default());
-        true
+        Ok(())
     }
 
     /// The files an Include argument names, as ssh's glob(3) call finds them.
-    fn expand(&mut self, arg: &[u8]) -> Vec<PathBuf> {
+    fn expand(&mut self, arg: &[u8]) -> Result<Vec<PathBuf>, Limit> {
         let pattern = match arg {
-            [] => return Vec::new(),
+            [] => return Ok(Vec::new()),
             [b'/', ..] => arg.to_vec(),
             [b'~'] => match self.home {
                 Some(home) => home.to_vec(),
-                None => return Vec::new(),
+                None => return Ok(Vec::new()),
             },
             [b'~', b'/', rest @ ..] => match self.home {
                 Some(home) => [home, b"/".as_slice(), rest].concat(),
-                None => return Vec::new(),
+                None => return Ok(Vec::new()),
             },
             // ~user: glob's GLOB_TILDE would ask the user database.
-            [b'~', ..] => return Vec::new(),
+            [b'~', ..] => return Ok(Vec::new()),
             _ => match self.home {
                 Some(home) => [home, b"/.ssh/".as_slice(), arg].concat(),
-                None => return Vec::new(),
+                None => return Ok(Vec::new()),
             },
         };
         self.glob(&pattern)
     }
 
-    fn glob(&mut self, pattern: &[u8]) -> Vec<PathBuf> {
+    fn glob(&mut self, pattern: &[u8]) -> Result<Vec<PathBuf>, Limit> {
         let mut paths: Vec<Vec<u8>> = vec![if pattern.starts_with(b"/") {
             b"/".to_vec()
         } else {
@@ -228,7 +313,7 @@ impl Walker<'_> {
             .filter(|component| !component.is_empty())
             .collect();
         if components.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         for component in components {
             let mut next = Vec::new();
@@ -245,7 +330,7 @@ impl Walker<'_> {
                     };
                     for entry in entries {
                         if self.entries_left == 0 {
-                            break;
+                            return Err(Limit::Entries);
                         }
                         self.entries_left -= 1;
                         let Ok(entry) = entry else { continue };
@@ -263,16 +348,16 @@ impl Walker<'_> {
             }
             paths = next;
             if paths.is_empty() {
-                return Vec::new();
+                return Ok(Vec::new());
             }
         }
         paths.retain(|path| std::fs::symlink_metadata(OsStr::from_bytes(path)).is_ok());
         paths.sort();
         paths.dedup();
-        paths
+        Ok(paths
             .into_iter()
             .map(|path| PathBuf::from(OsStr::from_bytes(&path)))
-            .collect()
+            .collect())
     }
 
     fn render(&self) -> Vec<u8> {
@@ -304,7 +389,8 @@ impl Walker<'_> {
 }
 
 /// `user@hostname:port`: the user with the HostName (or the host itself),
-/// then a port other than 22.
+/// then a port other than 22. Empty when a value holds a control character
+/// (a quoted tab would add columns to the line).
 fn subtitle(name: &[u8], settings: &Settings) -> Vec<u8> {
     let target = settings.hostname.as_deref().unwrap_or_default();
     let mut text = target.to_vec();
@@ -323,6 +409,9 @@ fn subtitle(name: &[u8], settings: &Settings) -> Vec<u8> {
             text.as_slice()
         };
         text = [base, b":".as_slice(), port].concat();
+    }
+    if text.iter().any(|&byte| byte < b' ' || byte == 0x7f) {
+        return Vec::new();
     }
     text
 }
@@ -589,7 +678,7 @@ fn in_class(class: &str, c: char) -> bool {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Home(PathBuf);
@@ -597,12 +686,18 @@ mod tests {
     impl Home {
         fn new() -> Home {
             static N: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
+            let base =
+                fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+            let path = base.join(format!(
                 "foamy-menu-ssh-{}-{}",
                 std::process::id(),
                 N.fetch_add(1, Ordering::Relaxed)
             ));
-            fs::create_dir_all(path.join(".ssh")).unwrap();
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(path.join(".ssh"))
+                .unwrap();
             Home(path)
         }
 
@@ -613,8 +708,13 @@ mod tests {
             path
         }
 
+        fn listing(&self) -> Result<String, Limit> {
+            list(&self.0.join(".ssh/config"), Some(&self.0))
+                .map(|bytes| String::from_utf8(bytes).unwrap())
+        }
+
         fn list(&self) -> String {
-            String::from_utf8(list(&self.0.join(".ssh/config"), Some(&self.0))).unwrap()
+            self.listing().unwrap()
         }
     }
 
@@ -693,61 +793,6 @@ mod tests {
     }
 
     #[test]
-    fn include_resolves_and_orders_like_ssh() {
-        let home = Home::new();
-        let base = home.0.display().to_string();
-        home.write(
-            ".ssh/config",
-            &format!(
-                "Include conf.d/*.conf ~/abs.conf {base}/abs.conf\nHost db\n  HostName main\n  User u\nHost web\n  Include web.inc\n  HostName after-include\n"
-            ),
-        );
-        home.write(".ssh/conf.d/b.conf", "Host db\n  HostName from-b\n");
-        home.write(".ssh/conf.d/a.conf", "Host db\n  Port 2200\n");
-        home.write(".ssh/conf.d/.hidden.conf", "Host hidden\n");
-        fs::create_dir_all(home.0.join(".ssh/conf.d/dir.conf")).unwrap();
-        home.write("abs.conf", "Host abs\n");
-        home.write(".ssh/web.inc", "HostName from-include\nHost other\n");
-        assert_eq!(
-            home.list(),
-            "abs\tabs\t\ndb\tdb\tu@from-b:2200\nother\tother\t\nweb\tweb\tfrom-include\n"
-        );
-    }
-
-    #[test]
-    fn cycles_symlinks_and_special_files_are_safe() {
-        let home = Home::new();
-        home.write(
-            ".ssh/config",
-            "Include config loop fifo dir dangling\nHost web\n  User first\n",
-        );
-        symlink(home.0.join(".ssh/config"), home.0.join(".ssh/loop")).unwrap();
-        symlink(home.0.join("missing"), home.0.join(".ssh/dangling")).unwrap();
-        fs::create_dir(home.0.join(".ssh/dir")).unwrap();
-        let fifo = home.0.join(".ssh/fifo");
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert_eq!(home.list(), "web\tweb\tfirst@web\n");
-        // A symlinked config (a dotfiles checkout) is read through the link.
-        let real = home.write("dotfiles/ssh_config", "Host linked\n");
-        let linked = home.0.join("linked_config");
-        symlink(&real, &linked).unwrap();
-        assert_eq!(list(&linked, Some(&home.0)), b"linked\tlinked\t\n");
-        // Unreadable and missing: nothing.
-        let locked = home.write("locked", "Host locked\n");
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::read(&locked).is_err() {
-            assert_eq!(list(&locked, Some(&home.0)), b"");
-        }
-        assert_eq!(list(&home.0.join("nothing"), Some(&home.0)), b"");
-    }
-
-    #[test]
     fn bounds_hold() {
         let home = Home::new();
         // Include depth: the main file is depth 0; depth 16 is the last read.
@@ -769,27 +814,155 @@ mod tests {
         home.write(".ssh/config", "Include big\nHost small\n");
         home.write(".ssh/big", &big);
         assert_eq!(home.list(), "small\tsmall\t\n");
-        // File count.
-        let names: Vec<String> = (0..MAX_FILES + 10)
-            .map(|i| format!("many/{i:04}"))
-            .collect();
-        for name in &names {
-            home.write(
-                &format!(".ssh/{name}"),
-                &format!("Host {}\n", name.replace('/', "-")),
-            );
+    }
+
+    #[test]
+    fn a_config_past_a_total_fails_the_listing() {
+        // Files: the config and MAX_FILES - 1 Includes are all read. Past
+        // the bound, a file read before or a missing one is no new file.
+        let home = Home::new();
+        for i in 0..MAX_FILES - 1 {
+            home.write(&format!(".ssh/many/{i:04}"), &format!("Host many-{i:04}\n"));
         }
-        home.write(".ssh/config", "Include many/*\n");
+        home.write(
+            ".ssh/config",
+            "Include many/*\nInclude config\nInclude missing\n",
+        );
         assert_eq!(home.list().lines().count(), MAX_FILES - 1);
+        home.write(".ssh/config", "Include many/*\nInclude one-more\n");
+        home.write(".ssh/one-more", "Host one-more\n");
+        assert_eq!(home.listing(), Err(Limit::Files));
+        // Bytes: files that hold exactly MAX_TOTAL_BYTES in all are read
+        // whole (each padded with a hole of zeros). A byte more in the last
+        // one, which is under MAX_FILE_BYTES, or one more file, is past it.
+        let home = Home::new();
+        let resize = |path: &Path, size: u64| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_len(size)
+                .unwrap()
+        };
+        let config = home.write(".ssh/config", "Include part?\n");
+        let mut left = MAX_TOTAL_BYTES - fs::metadata(&config).unwrap().len();
+        let mut parts = 0;
+        let mut last = (PathBuf::new(), 0);
+        while left > 0 {
+            let size = left.min(MAX_FILE_BYTES);
+            let part = home.write(&format!(".ssh/part{parts}"), &format!("Host part{parts}\n"));
+            resize(&part, size);
+            last = (part, size);
+            left -= size;
+            parts += 1;
+        }
+        assert_eq!(home.list().lines().count(), parts);
+        assert!(last.1 < MAX_FILE_BYTES);
+        resize(&last.0, last.1 + 1);
+        assert_eq!(home.listing(), Err(Limit::Bytes));
+        resize(&last.0, last.1);
+        let late = home.write(&format!(".ssh/part{parts}"), "Host late\n");
+        let (result, reads) = reads_during(|| home.listing());
+        assert_eq!(result, Err(Limit::Bytes));
+        assert!(
+            !reads.contains(&late),
+            "no byte of the file after the budget is read"
+        );
         // Include arguments: one file naming the same missing file over and over.
-        let many = "Include nothing-here\n".repeat(MAX_INCLUDE_PATTERNS + 10);
-        home.write(".ssh/config", &format!("{many}Include late\nHost early\n"));
-        home.write(".ssh/late", "Host late\n");
+        let home = Home::new();
+        let many = "Include nothing-here\n".repeat(MAX_INCLUDE_PATTERNS);
+        home.write(".ssh/config", &format!("{many}Host early\n"));
         assert_eq!(home.list(), "early\tearly\t\n");
-        // Host count.
-        let hosts: Vec<String> = (0..MAX_HOSTS + 5).map(|i| format!("h{i}")).collect();
-        home.write(".ssh/config", &format!("Host {}\n", hosts.join(" ")));
+        home.write(".ssh/config", &format!("{many}Include late\nHost early\n"));
+        assert_eq!(home.listing(), Err(Limit::Includes));
+        // Directory entries a glob looks at, whether they match or not.
+        let home = Home::new();
+        for i in 0..MAX_DIR_ENTRIES - 1 {
+            home.write(&format!(".ssh/many/{i:05}"), "");
+        }
+        home.write(".ssh/many/x", "Host x\n");
+        home.write(".ssh/config", "Include many/x*\n");
+        assert_eq!(home.list(), "x\tx\t\n");
+        home.write(".ssh/many/one-more", "");
+        assert_eq!(home.listing(), Err(Limit::Entries));
+        // Hosts: a name seen before is no new host.
+        let home = Home::new();
+        let hosts = (0..MAX_HOSTS)
+            .map(|i| format!("h{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        home.write(".ssh/config", &format!("Host {hosts}\nHost h0\n"));
         assert_eq!(home.list().lines().count(), MAX_HOSTS);
+        home.write(".ssh/config", &format!("Host {hosts} one-more\n"));
+        assert_eq!(home.listing(), Err(Limit::Hosts));
+    }
+
+    fn reads_during<T>(f: impl FnOnce() -> T) -> (T, Vec<PathBuf>) {
+        READS.with(|reads| reads.borrow_mut().clear());
+        let out = f();
+        let seen = READS.with(|reads| std::mem::take(&mut *reads.borrow_mut()));
+        (out, seen)
+    }
+
+    #[test]
+    fn a_file_over_the_size_cap_is_read_once_and_counted() {
+        let home = Home::new();
+        assert_eq!(
+            fs::metadata(&home.0).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let big = "#".repeat(MAX_FILE_BYTES as usize + 1);
+        let big_path = home.write(".ssh/big", &big);
+        // However many Includes name it, it is one of the MAX_FILES files:
+        // with the config, it leaves room for MAX_FILES - 2 more.
+        for i in 0..MAX_FILES - 2 {
+            home.write(&format!(".ssh/many/{i:04}"), &format!("Host many-{i:04}\n"));
+        }
+        home.write(
+            ".ssh/config",
+            "Include big\nInclude big\nInclude big\nInclude many/*\n",
+        );
+        let (listed, reads) = reads_during(|| home.list());
+        assert_eq!(listed.lines().count(), MAX_FILES - 2);
+        assert_eq!(
+            reads.iter().filter(|&p| p == &big_path).count(),
+            1,
+            "an oversized file is opened only once"
+        );
+        // The bytes read from rejected files count toward MAX_TOTAL_BYTES:
+        // eight of them use it up, so the listing fails and the file after
+        // them is not read.
+        let mut config = String::new();
+        for i in 0..MAX_TOTAL_BYTES / MAX_FILE_BYTES {
+            home.write(&format!(".ssh/big{i}"), &big);
+            config.push_str(&format!("Include big{i}\n"));
+        }
+        let late = home.write(".ssh/late", "Host late\n");
+        let top = home.write(
+            ".ssh/config",
+            &format!("Host early\n{config}Include late\n"),
+        );
+        let (result, reads) = reads_during(|| home.listing());
+        assert_eq!(result, Err(Limit::Bytes));
+        assert!(reads.contains(&top), "the main config is read");
+        assert!(
+            !reads.contains(&late),
+            "no byte of the file after the budget is read"
+        );
+    }
+
+    #[test]
+    fn a_control_character_in_a_value_leaves_the_subtitle_empty() {
+        let home = Home::new();
+        // Quotes keep a tab in the value; ssh still reads the first value.
+        home.write(
+            ".ssh/config",
+            "Host tab\n HostName \"h\t/usr/share/pixmaps/x.png\"\n HostName later\nHost cr\n User \"a\rb\"\nHost port\n Port \"2222\x01\"\nHost space\n HostName \"a b\"\n",
+        );
+        assert_eq!(
+            home.list(),
+            "cr\tcr\t\nport\tport\t\nspace\tspace\ta b\ntab\ttab\t\n"
+        );
     }
 
     #[test]

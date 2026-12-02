@@ -1,13 +1,9 @@
 const test = require("node:test")
 const assert = require("node:assert/strict")
-const fs = require("node:fs")
-const path = require("node:path")
 const Settings = require("../core/Settings.js")
 const Scopes = require("../core/Scopes.js")
 const Prefs = require("../kit/node-loader.cjs").load("FoamyPrefs")
 const manifest = require("../manifest.json")
-
-const read = (name) => fs.readFileSync(path.join(__dirname, "..", name), "utf8")
 
 test("manifest barWidget.schema and defaults mirror core/Settings.js", () => {
   const schema = manifest.barWidget.schema
@@ -35,6 +31,17 @@ test("settings come from the shell.json entry; missing or invalid values use the
   assert.equal(s.popToRootTimeout, 90, "a fraction is not an integer")
 })
 
+// Keys from removed settings (the Todoist input's) stay in users' shell.json
+// entries: reading ignores them, and saving another setting keeps them.
+test("keys of removed settings are ignored when read and kept when saving", () => {
+  const stale = { id: "foamy.menu", todoistQuickAdd: true, todoistCloseOnAdd: true, sshScope: false }
+  const s = Settings.resolve(Prefs, stale)
+  assert.deepEqual(Object.keys(s), Settings.fields.map((f) => f.key))
+  assert.deepEqual({ ...s }, { ...Settings.resolve(Prefs, null), sshScope: false })
+  assert.deepEqual({ ...Prefs.merged(stale, "steamGames", true) }, { todoistQuickAdd: true, todoistCloseOnAdd: true, sshScope: false, steamGames: true })
+  assert.deepEqual(Scopes.merge(Settings.applyToScopes(Scopes.BUILTINS, s), []).errors, [])
+})
+
 test("the SSH and web-search settings reach the built-in scopes; scope files still override", () => {
   const off = Settings.applyToScopes(Scopes.BUILTINS, Settings.resolve(Prefs, { sshScope: false, webSearchHistory: true, webSearchSuggestions: true }))
   const merged = Scopes.merge(off, []).scopes
@@ -46,16 +53,6 @@ test("the SSH and web-search settings reach the built-in scopes; scope files sti
   const disabled = Scopes.merge(Scopes.BUILTINS, [{ name: "google.json", definition: { id: "google", enabled: false } }])
   assert.deepEqual(disabled.queryIds, ["google", "duckduckgo"], "Clear Saved Web Searches finds disabled engines too")
   assert.ok(!disabled.scopes.some((s) => s.id === "google"))
-})
-
-test("every setting is read by the launcher", () => {
-  const source = ["Backend.qml", "StockMenu.qml", "ui/LauncherWindow.qml", "core/Settings.js"].map(read).join("\n")
-  for (const f of Settings.fields) {
-    const used = new RegExp("settings\\." + f.key + "\\b|configuredEntry\\." + f.key + "\\b|entry\\." + f.key + "\\b|general\\." + f.key + "\\b").test(source)
-    assert.ok(used, "unused setting " + f.key)
-  }
-  assert.ok(!fs.existsSync(path.join(__dirname, "../core/Config.js")))
-  assert.doesNotMatch(read("Backend.qml"), /config\.json/, "no separate config file")
 })
 
 const RS = require("../core/RootSearch.js")

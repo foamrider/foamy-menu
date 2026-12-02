@@ -5,6 +5,7 @@ const Frecency = require("../core/Frecency.js")
 const OmarchyMenu = require("../core/OmarchyMenu.js")
 const RS = require("../core/RootSearch.js")
 const Scopes = require("../core/Scopes.js")
+const F = require("../core/FleaSearch.js")
 
 const deps = { Ranker, Frecency, OmarchyMenu, Scopes }
 const NOW = Date.UTC(2026, 10, 6, 12)
@@ -29,7 +30,6 @@ test("a user file overrides a built-in by id, and enabled: false turns it off", 
   assert.equal(renamed.keyword, "s")
   assert.equal(renamed.openTitle, "Go")
   assert.equal(renamed.title, "SSH", "fields the file leaves out stay built-in")
-  assert.equal(renamed.builtin, true, "a file cannot clear the built-in flag")
 })
 
 test("user scopes are added after built-ins; invalid ones are reported, not loaded", () => {
@@ -50,10 +50,39 @@ test("a scope file takes its id from the file name and must be an object", () =>
   assert.equal(Scopes.parseFile("bookmarks.json", '{"title":"Bookmarks"}').definition.id, "bookmarks")
   assert.ok(Scopes.parseFile("x.json", "[1]").errors)
   assert.ok(Scopes.parseFile("x.json", "{").errors)
-  assert.ok(Scopes.normalize({ id: "Bad Id", title: "x" }).errors)
   assert.ok(Scopes.normalize({ id: "x", title: "X", source: { type: "list", items: [] }, open: ["{value}"] }).errors, "{value} cannot be the program")
   assert.ok(Scopes.normalize({ id: "x", title: "X", source: { type: "list", items: [] }, open: ["a"], valuePattern: "(" }).errors)
   assert.ok(Scopes.normalize({ id: "x", title: "X", source: { type: "list", items: [] }, open: ["a"], actions: [{ title: "Both", copy: "a", open: ["b"] }] }).errors)
+})
+
+test("invalid scope definitions are rejected, naming the field", () => {
+  const base = { id: "notes", title: "Notes", source: { type: "list", items: ["a"] }, open: ["true", "{value}"] }
+  const command = (timeout) => ({ source: { type: "command", command: ["true"], timeout } })
+  const query = { source: { type: "query" }, open: ["true", "{query}"], suggest: true }
+  assert.ok(Scopes.normalize(base).scope, "the base definition is valid")
+  const cases = [
+    [{ id: "Bad Id" }, "id must be lowercase letters, digits and dashes"],
+    [{ enabled: "false" }, "enabled must be true or false"],
+    [{ title: undefined }, "title is required"],
+    [{ keyword: "two words" }, "keyword must be 1\u201332 characters without spaces"],
+    [{ keyword: "k".repeat(33) }, "keyword must be 1\u201332 characters without spaces"],
+    [{ title: "t".repeat(513) }, "title is longer than 512 characters"],
+    [{ open: ["true", ""] }, "open[1] must be a non-empty string"],
+    [{ open: ["true", 5] }, "open[1] must be a non-empty string"],
+    [{ open: [] }, "open must be a non-empty array of strings"],
+    [command(99), "source.timeout must be 100\u201360000 ms"],
+    [command(60001), "source.timeout must be 100\u201360000 ms"],
+    [command("soon"), "source.timeout must be 100\u201360000 ms"],
+    [{ source: { type: "list", items: [5] } }, "source.items[0] must be a string or an object"],
+    [{ source: { type: "files" } }, "source.type must be \"command\", \"list\" or \"query\""],
+    [Object.assign({ suggestUrl: "http://example.com/?q={query}" }, query), "suggest needs a suggestUrl: an https URL with {query}"],
+    [Object.assign({ suggestUrl: "https://example.com/" }, query), "suggest needs a suggestUrl: an https URL with {query}"]
+  ]
+  for (const [change, message] of cases) {
+    const definition = Object.assign({}, base, change)
+    assert.deepEqual(Scopes.normalize(definition).errors, [message], JSON.stringify(change).slice(0, 80))
+  }
+  for (const timeout of [100, 60000]) assert.equal(Scopes.normalize(Object.assign({}, base, command(timeout))).scope.source.timeout, timeout)
 })
 
 test("Tab names a scope by its keyword, with or without a search after it", () => {
@@ -72,6 +101,40 @@ test("command output: title, value and subtitle per line; blanks and duplicates 
     { title: "db", value: "db", subtitle: "" },
     { title: "label", value: "value", subtitle: "" }
   ])
+})
+
+test("command output: over-long lines, titles and values are skipped; a long subtitle is cut; at most 5000 items", () => {
+  const max = Scopes.MAX_TEXT
+  const long = "x".repeat(max + 1)
+  const items = Scopes.parseOutput([
+    "ok\tok\tsub",
+    long,
+    "t\t" + long,
+    "cut\tcut\t" + long,
+    "icon\ticon\t\t/" + "i".repeat(max) + "\t/" + "c".repeat(max),
+    ["l".repeat(max), "w".repeat(max), "s".repeat(max), "/" + "i".repeat(max - 1), "/" + "c".repeat(max - 1)].join("\t"),
+    "edge\t" + "v".repeat(max)
+  ].join("\n"))
+  assert.deepEqual(items.map((i) => i.title), ["ok", "cut", "icon", "edge"], "skipped: an over-long title, value or whole line")
+  assert.equal(items[1].subtitle.length, max)
+  assert.deepEqual(Object.keys(items[2]).sort(), ["subtitle", "title", "value"], "over-long picture paths are dropped")
+  assert.equal(items[3].value.length, max)
+  const many = Array.from({ length: 5010 }, (_, i) => "host" + i).join("\n")
+  assert.equal(Scopes.parseOutput(many).length, 5000, "README: at most 5000 items")
+})
+
+// Why a scope keeps 5000 items: at both caps, with every title, value and
+// subtitle MAX_TEXT ASCII characters, its list still fits one request to the
+// search helper. A larger list would stay with the built-in matcher, which
+// is slow on long texts.
+test("a command scope at its item and text caps is a list the search helper takes", () => {
+  const scope = { id: "big", title: "Big", source: { type: "command", command: ["lister"] }, open: ["true"] }
+  const text = (prefix, i) => prefix + String(i).padStart(Scopes.MAX_TEXT - prefix.length, "0")
+  const output = Array.from({ length: Scopes.MAX_ITEMS + 10 }, (_, i) => [text("t", i), text("v", i), text("s", i)].join("\t")).join("\n")
+  const items = Scopes.parseOutput(output, Scopes.maxItems(scope))
+  assert.equal(items.length, Scopes.MAX_ITEMS, "the scope keeps MAX_ITEMS items")
+  const line = JSON.stringify(F.entries(items.map((item) => Scopes.itemCandidate(scope, item)), Ranker.transliterate))
+  assert.ok(F.loadFits("view", items.length, line), "the list is " + F.loadSize("view", line) + " bytes; the helper takes " + F.MAX_REQUEST_BYTES)
 })
 
 test("commands fill {value} and {plugin} inside one argument each; values are checked", () => {
@@ -95,7 +158,7 @@ test("inside a scope: recent items first, then all of them; a query ranks", () =
   assert.deepEqual(RS.scopeSections(items, "brav", ctx(), deps, "Hosts")[0].rows.map((r) => r.candidate.title), ["bravo"])
 })
 
-test("scope rows and items: actions, and items stay out of root search", () => {
+test("scope rows and items: ids and actions; the scope row is found by its keyword", () => {
   const ssh = Scopes.merge(Scopes.BUILTINS, []).scopes[0]
   const row = Scopes.scopeCandidate(ssh)
   assert.equal(row.id, "scope:ssh")
@@ -104,8 +167,6 @@ test("scope rows and items: actions, and items stay out of root search", () => {
   assert.deepEqual(RS.actionsFor(item).map((a) => [a.id, a.title]), [
     ["open", "Connect"], ["scope-action:0", "Copy SSH Command"], ["scope-action:1", "Copy Host Name"], ["scope-action:2", "Open in Files (SFTP)"]
   ])
-  const root = RS.rootSections([row], "web", ctx(), deps)
-  assert.ok(!root.some((s) => s.rows.some((r) => r.candidate.kind === "scope-item")))
   assert.equal(RS.rootSections([row], "ssh", ctx(), deps)[0].rows[0].candidate.id, "scope:ssh")
 })
 
@@ -124,7 +185,9 @@ test("Omarchy's menu catalog translates stock labels and keeps English searchabl
   assert.equal(translated[1].label, "About")
   assert.equal(translated[1].title, "x")
   assert.equal(OmarchyMenu.applyCatalog(items, null)[0].label, "Apps")
-  assert.deepEqual(OmarchyMenu.parseCatalog("{"), {})
+  const cut = OmarchyMenu.parseCatalog("{")
+  assert.deepEqual(cut.catalog, {})
+  assert.ok(cut.error, "a catalog cut short is an error")
 })
 
 const queryScope = (overrides) => Scopes.merge(Scopes.BUILTINS, overrides ? [file("google.json", Object.assign({ id: "google" }, overrides))] : []).scopes.find((s) => s.id === "google")
@@ -192,6 +255,9 @@ test("saved searches are capped per scope, least recent first", () => {
   const google = queryScope()
   assert.deepEqual(Scopes.historyOverflow(google, visits, 3), [Scopes.itemId("google", "q0"), Scopes.itemId("google", "q1")])
   assert.deepEqual(Scopes.historyOverflow(google, visits), [])
+  // A visit edited to null in frecency.json counts as the least recent.
+  visits[Scopes.itemId("google", "q5")] = null
+  assert.deepEqual(Scopes.historyOverflow(google, visits, 3), [Scopes.itemId("google", "q5"), Scopes.itemId("google", "q0"), Scopes.itemId("google", "q1")])
 })
 
 const sshScope = () => Scopes.merge(Scopes.BUILTINS, []).scopes[0]

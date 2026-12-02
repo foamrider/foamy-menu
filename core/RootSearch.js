@@ -109,11 +109,14 @@ function findAppWindow(clients, keys) {
 
 function menuCandidate(tree, item, guards, deps) {
   var crumbs = deps.OmarchyMenu.breadcrumb(tree, item.id)
+  var target = item.kind === "link" ? tree.items[item.target] : null
   var keywords = item.aliases.map(words).filter(function(k) { return k })
   if (item.title && item.title !== item.label) keywords.push(item.title)
   if (item.description) keywords.push(item.description)
   return {
     id: "omarchy:" + item.id,
+    // A row ID survives catalog edits. Capture what its actions dispatch while this tree is current.
+    menuIdentity: JSON.stringify([item.kind, item.action, item.target, item.provider, item.parent, target && target.kind, target && target.provider]),
     type: "command",
     kind: item.kind === "action" ? "omarchy-action" : (item.kind === "link" ? "omarchy-link" : "omarchy-menu"),
     title: item.label,
@@ -314,6 +317,9 @@ function rootSections(candidates, query, ctx, deps) {
   var decorated = []
   for (var i = 0; i < candidates.length; i++) {
     if (!isEnabled(candidates[i], ctx) || !passesFilter(candidates[i], ctx.filter)) continue
+    // "never" rows belong to their own view (a scope's items, the settings),
+    // not to any part of the root list.
+    if (candidates[i].rootSearch.when === "never") continue
     decorated.push(decorate(candidates[i], ctx, deps))
   }
   var opts = rankOptions(ctx)
@@ -633,7 +639,11 @@ function actionsFor(candidate) {
 
 function reorderFavorites(commands, id, action) {
   var favs = []
-  for (var key in commands) if (typeof commands[key].favoriteOrder === "number") favs.push({ id: key, order: commands[key].favoriteOrder })
+  for (var key in commands) {
+    // An entry edited to null in settings.json counts as no settings.
+    var order = (commands[key] || {}).favoriteOrder
+    if (typeof order === "number") favs.push({ id: key, order: order })
+  }
   favs.sort(function(a, b) { return a.order - b.order })
   var ids = favs.map(function(f) { return f.id })
   var at = ids.indexOf(id)

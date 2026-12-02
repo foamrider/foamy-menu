@@ -160,6 +160,9 @@ Item {
     onFailed: function (message) {
       backend.log("warning", "search", message)
     }
+    onMessage: function (level, text, metadata) {
+      backend.log(level, "search", text, metadata)
+    }
   }
   function subscribe(method, callback) {
     return Rpc.subscribe(backend.registry, method, callback)
@@ -374,7 +377,7 @@ Item {
       var prefixes = scopeSource.queryScopeIds.map(function (id) {
         return Scopes.itemId(id, "")
       })
-      frecencyStore.update(function (doc) {
+      backend.change(frecencyStore, function (doc) {
         for (var key in doc.items)
           for (var i = 0; i < prefixes.length; i++)
             if (key.indexOf(prefixes[i]) === 0)
@@ -531,9 +534,11 @@ Item {
   }
 
   // A search run in a query scope, or a value typed in a freeText scope,
-  // saved when the scope keeps history.
+  // saved when the scope keeps history. A search longer than a listed value
+  // (MAX_TEXT) still runs, but is not saved: frecency.json would hold every
+  // pasted text whole.
   function rememberSearch(scope, value) {
-    if (!scope.history || !frecencyStore.loaded)
+    if (!scope.history || !frecencyStore.loaded || value.length > Scopes.MAX_TEXT)
       return
     backend.recordVisit(Scopes.historyPrefix(scope) + value, "")
     var overflow = Scopes.historyOverflow(scope, frecencyStore.doc.items)
@@ -555,7 +560,7 @@ Item {
     // A value typed in a freeText scope: its typed row or a saved one.
     var typedValue = !searching && (candidate.kind === "scope-query" || candidate.saved === true)
     if (action === "delete-history" && candidate.saved) {
-      frecencyStore.update(function (doc) {
+      backend.change(frecencyStore, function (doc) {
         delete doc.items[candidate.id]
       })
       return {
@@ -569,7 +574,7 @@ Item {
       // A freeText scope's prefix holds only typed values: the items keep
       // their ranking.
       const prefix = Scopes.historyPrefix(scope)
-      frecencyStore.update(function (doc) {
+      backend.change(frecencyStore, function (doc) {
         for (var key in doc.items)
           if (key.indexOf(prefix) === 0)
             delete doc.items[key]
@@ -727,8 +732,8 @@ Item {
         }
       }
     case "delete-entry":
-      calculatorStore.update(function (doc) {
-        doc.history = doc.history.filter(function (h) {
+      backend.change(calculatorStore, function (doc) {
+        doc.history = Calculator.filterHistory(doc.history, "").filter(function (h) {
           return h.id !== historyId
         })
       })
@@ -740,7 +745,7 @@ Item {
         }
       }
     case "delete-all-entries":
-      calculatorStore.update(function (doc) {
+      backend.change(calculatorStore, function (doc) {
         doc.history = []
       })
       backend.emit("calculator.historyStateChanged", null)
@@ -756,7 +761,7 @@ Item {
 
   function historyEntry(id) {
     var key = String(id).slice("calculator-history:".length)
-    var list = calculatorStore.loaded ? calculatorStore.doc.history : []
+    var list = calculatorStore.loaded ? Calculator.filterHistory(calculatorStore.doc.history, "") : []
     for (var i = 0; i < list.length; i++)
       if (list[i].id === key)
         return list[i]
@@ -779,9 +784,31 @@ Item {
       Util.execDetached(command)
   }
 
+  // A change the user asked for. A store that refuses it (its file is from a
+  // newer build or cannot be used) fails the action with the reason, so no
+  // success is shown for a change that was not saved.
+  function change(store, mutator) {
+    if (store.update(mutator, true))
+      return
+    var file = store.path.slice(store.path.lastIndexOf("/") + 1)
+    if (!store.loaded)
+      throw new Error(backend.tr("%1 is not loaded yet", [file]))
+    if (store.writeError)
+      throw new Error(backend.tr("Could not save %1", [file]))
+    if (!store.lastError)
+      throw new Error(backend.tr("%1 is from a newer version and is read-only", [file]))
+    // The store's short reason, in the user's language, so a short toast
+    // still shows it; the log has the whole error.
+    throw new Error(backend.tr("%1 is read-only: %2", [file, backend.tr(store.lastReason[0], store.lastReason[1])]))
+  }
+
+  // A query longer than a listed value (MAX_TEXT) is no search term worth
+  // keeping: the visit counts without it.
   function recordVisit(id, query) {
     if (!frecencyStore.loaded)
       return
+    if (String(query || "").length > Scopes.MAX_TEXT)
+      query = ""
     frecencyStore.update(function (doc) {
       doc.items[id] = Frecency.recordVisit(doc.items[id] || null, Date.now(), query || "")
       if (query)
@@ -790,7 +817,7 @@ Item {
   }
 
   function updateCommand(id, mutator) {
-    settingsStore.update(function (doc) {
+    backend.change(settingsStore, function (doc) {
       var current = doc.commands[id] || {}
       var next = mutator(JSON.parse(JSON.stringify(current)))
       var empty = true
@@ -845,7 +872,14 @@ Item {
     var action = String(data && data.action || "open")
     var query = String(data && data.query || "").trim()
     var candidate = backend.decorated(id)
-    if (!candidate)
+    // The Actions panel keeps the displayed row. An ID-only caller uses the indexed row.
+    const shownIdentity = data && data.shownMenuIdentity !== undefined ? data.shownMenuIdentity : (candidate && candidate.menuIdentity || "")
+    if (candidate && candidate.menuIdentity && rebuildTimer.running) {
+      rebuildTimer.stop()
+      backend.rebuildCandidates()
+      candidate = backend.decorated(id)
+    }
+    if (!candidate || shownIdentity !== (candidate.menuIdentity || ""))
       throw new Error("Unknown command " + id)
 
     if (candidate.kind === "setting")
@@ -942,7 +976,7 @@ Item {
     case "favorite-up":
     case "favorite-down":
       var orders = RootSearch.reorderFavorites(settingsStore.doc.commands, id, action)
-      settingsStore.update(function (doc) {
+      backend.change(settingsStore, function (doc) {
         for (var key in orders) {
           var entry = doc.commands[key] || {}
           if (orders[key] === null)
@@ -988,7 +1022,7 @@ Item {
         }
       }
     case "reset-ranking":
-      frecencyStore.update(function (doc) {
+      backend.change(frecencyStore, function (doc) {
         delete doc.items[id]
       })
       return {
@@ -1036,21 +1070,27 @@ Item {
         var t0 = Date.now()
         JSON.stringify(settingsStore.doc)
         JSON.stringify(frecencyStore.doc)
+        JSON.stringify(calculatorStore.doc)
         return {
           workMs: Date.now() - t0,
           settings: {
             loaded: settingsStore.loaded,
             readOnly: settingsStore.readOnly,
-            error: settingsStore.lastError
+            error: settingsStore.lastError || settingsStore.writeError
           },
           frecency: {
             loaded: frecencyStore.loaded,
             readOnly: frecencyStore.readOnly,
-            error: frecencyStore.lastError
+            error: frecencyStore.lastError || frecencyStore.writeError
+          },
+          calculator: {
+            loaded: calculatorStore.loaded,
+            readOnly: calculatorStore.readOnly,
+            error: calculatorStore.lastError || calculatorStore.writeError
           },
           loaded: settingsStore.loaded,
           readOnly: settingsStore.readOnly,
-          error: settingsStore.lastError
+          error: settingsStore.lastError || settingsStore.writeError
         }
       },
       info: function () {
@@ -1079,11 +1119,9 @@ Item {
           uiZoom: settingsStore.doc.general.uiZoom
         })
       },
+      // A store that refuses the change fails it with the same texts as any
+      // other change the user asks for (Backend.change).
       updateGeneralSettings: function (data) {
-        if (!settingsStore.loaded)
-          throw new Error("settings not loaded")
-        if (settingsStore.readOnly)
-          throw new Error("settings are read-only: " + (settingsStore.lastError || "written by a newer build"))
         var patch = data && typeof data === "object" ? data : {}
         for (var key in patch) {
           if (key !== "uiZoom")
@@ -1091,7 +1129,7 @@ Item {
           if (typeof patch.uiZoom !== "number" || !isFinite(patch.uiZoom))
             throw new Error("uiZoom must be a number")
         }
-        settingsStore.update(function (doc) {
+        backend.change(settingsStore, function (doc) {
           if (patch.uiZoom !== undefined)
             doc.general.uiZoom = patch.uiZoom
         })
@@ -1112,12 +1150,14 @@ Item {
           throw new Error("Unknown command " + id)
         if (data.alias !== undefined && data.alias !== null) {
           var alias = String(data.alias).trim().toLowerCase()
+          // Both refusals reach the alias view's toast: AltGr+Space types
+          // U+00A0 on the Norwegian layout, which its Space key lets through.
           if (/\s/.test(alias))
-            throw new Error("An alias cannot contain spaces")
+            throw new Error(backend.tr("An alias cannot contain spaces"))
           var commands = settingsStore.doc.commands
           for (var other in commands) {
-            if (other !== id && commands[other].alias === alias && alias)
-              throw new Error("Alias “" + alias + "” is already used by " + ((backend.candidatesById[other] || {}).title || other))
+            if (other !== id && (commands[other] || {}).alias === alias && alias)
+              throw new Error(backend.tr("Alias “%1” is already used by %2", [alias, (backend.candidatesById[other] || {}).title || other]))
           }
         }
         backend.updateCommand(id, function (s) {
@@ -1415,13 +1455,16 @@ Item {
         scopeSource.refresh(scopeSource.scopes[i].id)
   }
 
-  // State of the scope on screen, for its empty and loading text.
+  // State of the scope on screen, for its empty and loading text. The
+  // failure is a catalog text with its values.
   function scopeState(scopeId) {
     var scope = scopeSource.scope(scopeId)
+    var failure = scopeSource.failures[scopeId]
     return {
       loaded: Scopes.isQuery(scope) || !!scopeSource.items[scopeId],
       loading: scopeSource.loading,
-      failure: scopeSource.failures[scopeId] || "",
+      failure: failure ? failure[0] : "",
+      failureValues: failure ? failure[1] : [],
       emptyText: scope ? scope.emptyText : "",
       placeholder: scope ? scope.placeholder : "",
       keyword: scope ? scope.keyword : "",

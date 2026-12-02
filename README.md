@@ -28,8 +28,10 @@ one query per keystroke, and skips fields that cannot match before scoring
 them. So every view matches the same rows at each strictness, misspellings
 included. The built-in matcher takes over in every view for the rest of the
 shell session when the helper is missing for the CPU, exits, fails or takes
-over a second to answer. It also matches a query over 256 characters, and
-the views the helper does not search: a web search scope's saved searches and
+over a second to answer. It also matches a query over 256 characters, a
+list past the helper's limits (a request over 8 MiB, or more than 20,000
+entries; the other list stays with the helper), and the views the helper
+does not search: a web search scope's saved searches and
 Calculator History. The same binary
 lists the SSH scope's hosts (`foamy-menu-search ssh-hosts`) and the Games
 scope's Steam games (`foamy-menu-search steam-games`), one short run each time
@@ -147,7 +149,14 @@ omarchy bar get foamy.menu webSearchHistory
 font uses Omarchy's). `width` is a minimum: the launcher keeps its 750-unit
 layout and stays inside the screen; stock menus keep their own width rules.
 Zoom (Ctrl +/−), favorites, aliases, ranking and history are not settings:
-they are kept in `~/.local/share/foamy-menu/db/`.
+they are kept in `~/.local/share/foamy-menu/db/`. A file there that Foamy
+cannot use (not JSON, or a part of the wrong type) is left as it is: the
+launcher starts without that file's data, saves nothing to it and logs why.
+Fix the file and Foamy reads it again; remove it and Foamy starts a new one.
+The same holds for a file from a newer build. A usable file that is removed
+or emptied while the shell runs keeps its data in the launcher, which writes
+it again with the next change: to start over, remove it while the shell is
+stopped.
 
 ## Scopes
 
@@ -189,8 +198,12 @@ the host's own blocks, read the way ssh reads them: keywords in any case,
 setting wins; `Include` is read where it stands (globs, relative paths under
 `~/.ssh`, `~/`), each file once, so cycles are harmless. `Match` blocks and
 pattern blocks such as `Host *` are not applied. Files are read with bounds
-(1 MiB each, 256 files, Include depth 16) and only when they resolve to a
-regular file; `FOAMY_SSH_CONFIG` names another config (for tests). Enter opens
+(1 MiB each, a larger file is skipped; Include depth 16) and only when they
+resolve to a regular file. A config past a total (256 files, 8 MiB in all,
+4096 Include arguments, 16384 directory entries for Include globs, 10,000
+hosts) is not listed in part: the scope keeps the hosts it had and logs why,
+or says why it could not load them. `FOAMY_SSH_CONFIG` names another config
+(for tests). Enter opens
 the default terminal through `omarchy-launch-tui --app-id=TUI.tile` and runs
 `ssh <host>`; if ssh fails, the window stays open until a key is pressed.
 Ctrl+K offers **Copy SSH Command**, **Copy Host Name** and **Open in Files
@@ -272,7 +285,8 @@ omarchy bar set foamy.menu webSearchSuggestions true --json
   **Recent Searches**, ranked by use and narrowed by what you type. They stay
   in Foamy's own data (`~/.local/share/foamy-menu/db/frecency.json`), at most
   100 per scope. Ctrl+D deletes one; Ctrl+Shift+D clears the scope's history.
-  With history off nothing is saved.
+  A search longer than 512 characters runs but is not saved. With history
+  off nothing is saved.
 - `webSearchSuggestions`: the engine's autocomplete is listed under **Suggestions** as you
   type. This sends what you type to the engine (after a short pause, one
   request at a time); nothing is sent while it is off.
@@ -359,7 +373,8 @@ and `cover` too. It runs when the scope is entered, with a
 10-second default timeout (`timeout` 100–60000 ms): at the deadline the
 command's process group (the command and what it started) gets SIGTERM, and
 SIGKILL a second later. The previous list stays on screen while it
-refreshes, and a failed run keeps it. At most 5000 items; the launcher reads
+refreshes, and a failed run keeps it. At most 5000 items (10,000 hosts from
+the SSH scope's own host list); the launcher reads
 at most 8 MiB of a command's output (a fixed `bash` wrapper pipes it through
 `head -c`), so a command that prints more is stopped there by SIGPIPE, and
 the whole lines before the cut are its list.
@@ -464,15 +479,16 @@ toolchain (`rust-toolchain.toml`, rustup with the musl targets), installs
 `bin/<arch>/foamy-menu-search` and updates `search/native.pin`. Cargo output goes
 to `~/.cache/foamy-native/foamy-menu`, never into the plugin folder, which the
 shell watches. `bin/build-search --test` runs rustfmt, clippy and the cargo tests;
-`--verify` rebuilds from scratch and compares bytes. Commit the binaries and the
-pin with the source. The helper tests (`cargo test --test protocol` in `search/`,
+`--verify` rebuilds from scratch and compares bytes. Commit the binaries and
+the pin with the source. The helper tests
+(`cargo test --test protocol` in `search/`,
 `node --test tests/*.test.js`) run against another build when `FOAMY_HELPER` holds
 a JSON argv prefix with an absolute path, e.g.
 `FOAMY_HELPER="[\"$PWD/bin/aarch64/foamy-menu-search\"]"` (qemu-user binfmt).
-`tests/ssh-hosts.test.js` runs `foamy-menu-search ssh-hosts` next to the retired
-Bash lister (`tests/fixtures/foamy-ssh-hosts.sh`, a test fixture only) over
-fixture homes and requires the same bytes, or the documented ssh-correct
-difference where the script misread `ssh_config`. `tests/fetch.test.js` runs
+`tests/ssh-hosts.test.js` runs `foamy-menu-search ssh-hosts` over fixture homes
+and requires the exact output for each `ssh_config` rule.
+`tests/ssh-connect.test.js` runs `bin/foamy-ssh-connect` against a stand-in
+`ssh`. `tests/fetch.test.js` runs
 the bounded curl fetch (`core/Fetch.js`) against a local HTTPS server with a
 throwaway `openssl` certificate: normal, oversized, endless and stalled replies.
 
@@ -486,15 +502,33 @@ lives in `core/`, I/O in `services/`, and the launcher UI in `ui/`. `Menu.qml` r
 
 `tests/runtime.py` exercises the stock adapter. `tests/launcher.py` exercises
 the new launcher, action panel, calculator, Apps grid, scopes (a fake
-`~/.ssh/config` read by the bundled helper, a user scope file, Enter through a
-stubbed `omarchy-launch-tui`), keyboard navigation, theme/width layouts,
+`~/.ssh/config` read by the bundled helper, a user scope file, one whose
+command fails, Enter through a stubbed `omarchy-launch-tui`), keyboard navigation, theme/width layouts,
 route handoffs, and the rates and suggestion fetches against a local HTTPS
 server in an isolated offscreen shell with stub commands. It runs the
-dark layout in English and the light layout in Norwegian. `preview.png` is
+dark layout in English and the light layout in Norwegian. The light run also
+runs the fetch, command scope and paste probes and checks that no fetch put
+its URL on curl's command line, and it moves `XDG_CONFIG_HOME` away from
+`~/.config`: the settings must still come from `~/.config/omarchy/shell.json`.
+A last dark run uses foamy-kit's dim-red theme (its red reads 2.70:1 on the
+background): the error texts and the destructive label must still read at
+4.5:1. Every run checks that the stores it saved are owner-only. `preview.png` is
 `root.png` from the English dark run of
 `python3 -I tests/launcher.py --shots DIR`. `tests/app-focuser.py` runs the
 app focuser against a fake `hyprctl`: quick repeated opens each focus the
-open window.
+open window, focus waits until the launcher's layer is gone, and a lookup
+that fails (bad output, an error, a hung `hyprctl`) launches the app once.
+`tests/json-store.py` runs the store that holds favorites, aliases, ranking
+and calculator history against real files: a new file, unusable ones and
+one from a newer build (left as they are, and new stores once removed), one
+without a part, a save just before the store goes, a file another program
+replaced, empties to save in place, or removes, and an unusable file fixed
+in place.
+It then starts the backend over an unusable calculator.json and a
+settings.json without its general settings and with a command entry edited
+to null, saves the zoom, an alias and a favorite, and checks that long
+searches are not saved; last it replaces calculator.json with a history
+that holds a null entry and deletes the calculation after it.
 The tests use the foamy-kit harness (`FOAMY_KIT`, default `~/GitHub/Personal/foamy-kit`).
 They run on Omarchy 4.5: `FOAMY_HOST_45` (a shell directory), else
 `$OMARCHY_TEST_ROOT/shell`, else the installed `/usr/share/omarchy/shell`.

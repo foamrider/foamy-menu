@@ -38,8 +38,12 @@
 //!
 //! Bounds: [`MAX_VDF_BYTES`] per text file (read with
 //! `foamy_helper::fs::read_file_limited`: no symlinks, FIFOs or devices),
+//! [`MAX_MANIFEST_BYTES`] read from app manifests in all (the bytes read
+//! from one over its limit included; reaching it fails the listing: exit 1
+//! with the reason on stderr and nothing printed, as the list would miss
+//! the games after it),
 //! [`MAX_LIBRARIES`] libraries, [`MAX_DIR_ENTRIES`] directory entries per
-//! folder, [`MAX_GAMES`] games, [`MAX_APPINFO_ENTRY`] bytes per appinfo entry,
+//! folder, [`MAX_GAMES`] apps, [`MAX_APPINFO_ENTRY`] bytes per appinfo entry,
 //! [`MAX_STRING_TABLE`] bytes and [`MAX_STRINGS`] strings in its string table,
 //! and nesting [`MAX_DEPTH`] in either KeyValues form.
 
@@ -52,13 +56,30 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::SystemTime;
 
+#[cfg(test)]
+thread_local! {
+    static READS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    #[cfg(test)]
+    READS.with(|reads| reads.borrow_mut().push(path.to_path_buf()));
+    read_file_limited(path, limit)
+}
+
 /// Bytes per text KeyValues file (libraryfolders.vdf, app manifests).
 pub(crate) const MAX_VDF_BYTES: u64 = 1024 * 1024;
+/// Bytes read from app manifests across all libraries. Manifests that give
+/// no installed app do not count toward [`MAX_GAMES`], so this bounds the
+/// reads of a folder full of them; a real manifest is a few KiB. A listing
+/// that reaches it is an error, not a shorter list.
+pub(crate) const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 /// Library folders read, the root included.
 pub(crate) const MAX_LIBRARIES: usize = 64;
 /// Directory entries examined in one folder (steamapps, an art folder).
 pub(crate) const MAX_DIR_ENTRIES: usize = 65_536;
-/// Games listed (the scope keeps at most this many items).
+/// Installed apps, tools among them (left out only after the cut): no
+/// manifest is read after this many. The scope keeps at most this many items.
 pub(crate) const MAX_GAMES: usize = 5_000;
 /// Bytes of one appinfo.vdf entry; a larger size ends the scan.
 pub(crate) const MAX_APPINFO_ENTRY: u32 = 16 * 1024 * 1024;
@@ -145,7 +166,13 @@ pub(crate) fn main() -> ExitCode {
         Some(root) => Some(PathBuf::from(root)),
         None => home.as_deref().and_then(find_root),
     };
-    let output = root.map(|root| format(&list(&root))).unwrap_or_default();
+    let output = match root.map(|root| list(&root)).transpose() {
+        Ok(games) => games.map(|games| format(&games)).unwrap_or_default(),
+        Err(error) => {
+            eprintln!("foamy-menu-search: steam-games: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut stdout = io::stdout().lock();
     match stdout.write_all(&output).and_then(|()| stdout.flush()) {
         Ok(()) => ExitCode::SUCCESS,
@@ -169,18 +196,27 @@ pub(crate) fn find_root(home: &Path) -> Option<PathBuf> {
     .map(|root| fs::canonicalize(&root).unwrap_or(root))
 }
 
-/// Every installed game under a Steam root, sorted by name.
-pub(crate) fn list(root: &Path) -> Vec<Game> {
+/// Every installed game under a Steam root, sorted by name; an error once
+/// [`MAX_MANIFEST_BYTES`] are read, since manifests after it are not read.
+pub(crate) fn list(root: &Path) -> io::Result<Vec<Game>> {
     let mut seen = HashSet::new();
     let mut installed = Vec::new();
-    for library in libraries(root) {
-        for (appid, name) in manifests(&library) {
-            if installed.len() >= MAX_GAMES {
-                break;
-            }
+    let mut budget = MAX_MANIFEST_BYTES;
+    // Manifests are read one at a time, so none is read past either limit.
+    'libraries: for library in libraries(root) {
+        for (appid, name) in manifests(&library, &mut budget) {
             if seen.insert(appid) {
                 installed.push((appid, name));
+                if installed.len() >= MAX_GAMES {
+                    break 'libraries;
+                }
             }
+        }
+        if budget == 0 {
+            return Err(io::Error::other(format!(
+                "app manifests hold more than {} MiB; not listing part of the games",
+                MAX_MANIFEST_BYTES / (1024 * 1024)
+            )));
         }
     }
     let wanted: HashSet<u32> = installed.iter().map(|(appid, _)| *appid).collect();
@@ -205,7 +241,7 @@ pub(crate) fn list(root: &Path) -> Vec<Game> {
             .cmp(&b.name.to_lowercase())
             .then(a.appid.cmp(&b.appid))
     });
-    games
+    Ok(games)
 }
 
 pub(crate) fn format(games: &[Game]) -> Vec<u8> {
@@ -240,8 +276,7 @@ pub(crate) fn libraries(root: &Path) -> Vec<PathBuf> {
     let mut out = vec![root.to_path_buf()];
     let mut seen: HashSet<PathBuf> = HashSet::new();
     seen.insert(fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
-    let Ok(data) = read_file_limited(&root.join("steamapps/libraryfolders.vdf"), MAX_VDF_BYTES)
-    else {
+    let Ok(data) = read_limited(&root.join("steamapps/libraryfolders.vdf"), MAX_VDF_BYTES) else {
         return out;
     };
     let Some(top) = parse_text(&data) else {
@@ -271,12 +306,13 @@ pub(crate) fn libraries(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// `(appid, name)` of each app manifest in a library, by file name.
-pub(crate) fn manifests(library: &Path) -> Vec<(u32, String)> {
-    let Ok(dir) = fs::read_dir(library.join("steamapps")) else {
-        return Vec::new();
-    };
-    let mut files: Vec<(u32, PathBuf)> = dir
+/// `(appid, name)` of each app manifest in a library, by file name; each
+/// manifest is read when the iterator reaches it, and none once `budget`
+/// (bytes, charged for every read) is used up.
+pub(crate) fn manifests(library: &Path, budget: &mut u64) -> impl Iterator<Item = (u32, String)> {
+    let mut files: Vec<(u32, PathBuf)> = fs::read_dir(library.join("steamapps"))
+        .into_iter()
+        .flatten()
         .take(MAX_DIR_ENTRIES)
         .filter_map(Result::ok)
         .filter_map(|entry| {
@@ -289,19 +325,34 @@ pub(crate) fn manifests(library: &Path) -> Vec<(u32, String)> {
     files.sort();
     files
         .into_iter()
-        .filter_map(|(appid, path)| {
-            let data = read_file_limited(&path, MAX_VDF_BYTES).ok()?;
-            let state = parse_text(&data)?;
-            let state = state.get("AppState")?;
-            if state.str("appid").and_then(parse_appid) != Some(appid) {
-                return None;
+        .map_while(move |(appid, path)| (*budget > 0).then(|| manifest(appid, &path, budget)))
+        .flatten()
+}
+
+/// `(appid, name)` of one app manifest when it gives an installed app.
+fn manifest(appid: u32, path: &Path, budget: &mut u64) -> Option<(u32, String)> {
+    let limit = MAX_VDF_BYTES.min(*budget);
+    let data = match read_limited(path, limit) {
+        Ok(data) => data,
+        Err(error) => {
+            // InvalidData is the over-limit refusal, after limit + 1 bytes
+            // were read: they count toward the budget too.
+            if error.kind() == io::ErrorKind::InvalidData {
+                *budget = budget.saturating_sub(limit + 1);
             }
-            if matches!(state.str("StateFlags"), Some("0" | "1")) {
-                return None;
-            }
-            Some((appid, clean_name(state.str("name")?)?))
-        })
-        .collect()
+            return None;
+        }
+    };
+    *budget -= data.len() as u64;
+    let state = parse_text(&data)?;
+    let state = state.get("AppState")?;
+    if state.str("appid").and_then(parse_appid) != Some(appid) {
+        return None;
+    }
+    if matches!(state.str("StateFlags"), Some("0" | "1")) {
+        return None;
+    }
+    Some((appid, clean_name(state.str("name")?)?))
 }
 
 fn parse_appid(text: &str) -> Option<u32> {
@@ -701,6 +752,7 @@ fn parse_binary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
@@ -709,12 +761,18 @@ mod tests {
     impl Root {
         fn new() -> Root {
             static N: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
+            let base =
+                fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+            let path = base.join(format!(
                 "foamy-menu-steam-{}-{}",
                 std::process::id(),
                 N.fetch_add(1, Ordering::Relaxed)
             ));
-            fs::create_dir_all(path.join("steamapps")).unwrap();
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(path.join("steamapps"))
+                .unwrap();
             Root(path)
         }
 
@@ -829,8 +887,14 @@ mod tests {
             "an unclosed object is rejected"
         );
         assert_eq!(parse_text(br#""a" "b" }"#), None);
-        let deep = "\"k\" {".repeat(MAX_DEPTH + 2);
-        assert_eq!(parse_text(deep.as_bytes()), None, "nesting is bounded");
+        // Closed objects, so only the depth bound can reject the deeper one.
+        let nested = |depth: usize| format!("{}{}", "\"k\" {".repeat(depth), "}".repeat(depth));
+        assert!(parse_text(nested(MAX_DEPTH).as_bytes()).is_some());
+        assert_eq!(
+            parse_text(nested(MAX_DEPTH + 1).as_bytes()),
+            None,
+            "nesting is bounded"
+        );
     }
 
     #[test]
@@ -867,20 +931,38 @@ mod tests {
 
     #[test]
     fn binary_values_of_every_type_parse() {
-        let mut data = vec![0x02];
-        data.extend_from_slice(b"i\0");
-        data.extend_from_slice(&(-3i32).to_le_bytes());
-        data.push(0x07);
-        data.extend_from_slice(b"u\0");
-        data.extend_from_slice(&u64::MAX.to_le_bytes());
+        // One value of each type, then "last": finding it proves that every
+        // value before it took the right number of bytes.
+        let mut data = Vec::new();
+        for kind in [0x02u8, 0x03, 0x04, 0x06] {
+            data.push(kind);
+            data.extend_from_slice(format!("four{kind}\0").as_bytes());
+            data.extend_from_slice(&(-3i32).to_le_bytes());
+        }
+        for kind in [0x07u8, 0x0a] {
+            data.push(kind);
+            data.extend_from_slice(format!("eight{kind}\0").as_bytes());
+            data.extend_from_slice(&u64::MAX.to_le_bytes());
+        }
         data.push(0x05);
-        data.extend_from_slice(b"w\0");
+        data.extend_from_slice(b"wide\0");
         data.extend_from_slice(&[b'h', 0, b'i', 0, 0, 0]);
+        data.push(0x00);
+        data.extend_from_slice(b"object\0");
         data.push(0x08);
-        let kv = Kv::Obj(parse_binary(&data, &mut 0, None, 0).unwrap());
-        assert_eq!(kv.str("i"), Some("-3"));
-        assert_eq!(kv.str("u"), Some("18446744073709551615"));
-        assert_eq!(kv.str("w"), Some("hi"));
+        data.push(0x01);
+        data.extend_from_slice(b"last\0v\0");
+        data.push(0x0b);
+        let kv = Kv::Obj(
+            parse_binary(&data, &mut 0, None, 0)
+                .expect("each value takes its own width, and 0x0b ends the object"),
+        );
+        assert_eq!(kv.str("last"), Some("v"));
+        assert_eq!(kv.str("four2"), Some("-3"));
+        assert_eq!(kv.str("eight7"), Some("18446744073709551615"));
+        assert_eq!(kv.str("eight10"), Some("-1"));
+        assert_eq!(kv.str("wide"), Some("hi"));
+        assert_eq!(kv.get("object"), Some(&Kv::Obj(Vec::new())));
         assert_eq!(
             parse_binary(&[0x09, b'k', 0], &mut 0, None, 0),
             None,
@@ -890,6 +972,18 @@ mod tests {
             parse_binary(&[0x01, b'k', 0, b'v'], &mut 0, None, 0),
             None,
             "truncated data too"
+        );
+        // Closed objects, so only the depth bound can reject the deeper one.
+        let nested = |depth: usize| {
+            let mut bytes = [0x00u8, 0x00].repeat(depth);
+            bytes.extend(std::iter::repeat_n(0x08, depth + 1));
+            bytes
+        };
+        assert!(parse_binary(&nested(MAX_DEPTH), &mut 0, None, 0).is_some());
+        assert_eq!(
+            parse_binary(&nested(MAX_DEPTH + 1), &mut 0, None, 0),
+            None,
+            "nesting is bounded"
         );
     }
 
@@ -944,7 +1038,7 @@ mod tests {
             .unwrap();
         let flat = root.write("appcache/librarycache/9_library_600x900.jpg", b"flat");
 
-        let games = list(&root.0);
+        let games = list(&root.0).unwrap();
         assert_eq!(
             games,
             vec![
@@ -967,17 +1061,118 @@ mod tests {
         assert_eq!(text.lines().count(), 2);
     }
 
+    fn reads_during<T>(f: impl FnOnce() -> T) -> (T, HashSet<PathBuf>) {
+        READS.with(|reads| reads.borrow_mut().clear());
+        let out = f();
+        let seen = READS.with(|reads| reads.borrow_mut().drain(..).collect());
+        (out, seen)
+    }
+
     #[test]
-    fn a_missing_steam_lists_nothing() {
+    fn no_manifest_is_read_once_max_games_apps_are_found() {
         let root = Root::new();
-        fs::remove_dir_all(root.0.join("steamapps")).unwrap();
-        assert!(list(&root.0).is_empty());
-        assert_eq!(find_root(&root.0), None);
-        fs::create_dir_all(root.0.join(".local/share/Steam/steamapps")).unwrap();
         assert_eq!(
-            find_root(&root.0),
-            Some(fs::canonicalize(root.0.join(".local/share/Steam")).unwrap())
+            fs::metadata(&root.0).unwrap().permissions().mode() & 0o777,
+            0o700
         );
+        let lib = root.0.join("lib2");
+        root.write(
+            "steamapps/libraryfolders.vdf",
+            format!(
+                "\"libraryfolders\" {{ \"1\" {{ \"path\" \"{}\" }} }}",
+                lib.display()
+            ),
+        );
+        let last = MAX_GAMES as u32;
+        for appid in 1..=last + 1 {
+            root.manifest("", appid, "Game");
+        }
+        root.manifest("lib2", last + 2, "Later");
+        let manifest = |dir: &str, appid: u32| {
+            root.0
+                .join(format!("{dir}steamapps/appmanifest_{appid}.acf"))
+        };
+        let (games, reads) = reads_during(|| list(&root.0).unwrap());
+        assert_eq!(games.len(), MAX_GAMES);
+        assert!(
+            reads.contains(&manifest("", last)),
+            "the last manifest kept"
+        );
+        assert!(
+            !reads.contains(&manifest("", last + 1)),
+            "the manifest after the limit"
+        );
+        assert!(
+            !reads.contains(&manifest("lib2/", last + 2)),
+            "a manifest of the next library"
+        );
+    }
+
+    #[test]
+    fn no_manifest_is_read_once_the_manifest_bytes_are_read() {
+        let root = Root::new();
+        let lib = root.0.join("lib2");
+        root.write(
+            "steamapps/libraryfolders.vdf",
+            format!(
+                "\"libraryfolders\" {{ \"1\" {{ \"path\" \"{}\" }} }}",
+                lib.display()
+            ),
+        );
+        root.manifest("", 1, "First");
+        // Manifests that give no app: in turn one over its limit (its read
+        // counts limit + 1 bytes) and one of zeros read whole, together a
+        // little over the budget. Sparse, so they take no space.
+        let rejected = (MAX_MANIFEST_BYTES / MAX_VDF_BYTES) as u32;
+        for i in 0..rejected {
+            File::create(root.0.join(format!("steamapps/appmanifest_{}.acf", 2 + i)))
+                .unwrap()
+                .set_len(MAX_VDF_BYTES + u64::from(i % 2 == 0))
+                .unwrap();
+        }
+        let later = 2 + rejected;
+        root.manifest("", later, "Later");
+        root.manifest("lib2", later + 1, "Next library");
+        let (result, reads) = reads_during(|| list(&root.0));
+        assert!(
+            reads.contains(&root.0.join("steamapps/appmanifest_1.acf")),
+            "the first manifest"
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "app manifests hold more than 64 MiB; not listing part of the games",
+            "a listing that reaches the budget fails"
+        );
+        assert!(
+            !reads.contains(&root.0.join(format!("steamapps/appmanifest_{later}.acf"))),
+            "the manifest after the budget"
+        );
+        assert!(
+            !reads.contains(&lib.join(format!("steamapps/appmanifest_{}.acf", later + 1))),
+            "a manifest of the next library"
+        );
+    }
+
+    #[test]
+    fn the_steam_root_is_the_first_candidate_with_steamapps() {
+        let home = Root::new();
+        fs::remove_dir_all(home.0.join("steamapps")).unwrap();
+        assert!(list(&home.0).unwrap().is_empty());
+        assert_eq!(find_root(&home.0), None);
+        let real = |rel: &str| {
+            fs::create_dir_all(home.0.join(rel).join("steamapps")).unwrap();
+            fs::canonicalize(home.0.join(rel)).unwrap()
+        };
+        // Created from the last candidate to the first: each takes over.
+        let flatpak = real(".var/app/com.valvesoftware.Steam/.local/share/Steam");
+        assert_eq!(find_root(&home.0), Some(flatpak));
+        let native = real(".local/share/Steam");
+        assert_eq!(find_root(&home.0), Some(native));
+        // Steam's own link comes first, and the root is the folder it names.
+        let linked = real("elsewhere/Steam");
+        fs::create_dir_all(home.0.join(".steam")).unwrap();
+        std::os::unix::fs::symlink(&linked, home.0.join(".steam/steam")).unwrap();
+        assert_eq!(find_root(&home.0), Some(linked));
     }
 
     #[test]
@@ -991,5 +1186,61 @@ mod tests {
         assert_eq!(parse_appid("007"), Some(7));
         assert_eq!(parse_appid("0"), None);
         assert_eq!(parse_appid("99999999999"), None);
+    }
+
+    #[test]
+    fn a_hostile_appinfo_is_bounded_and_never_panics() {
+        let root = Root::new();
+        let game: &[(&str, &str)] = &[("type", "Game")];
+        // An entry size over the cap ends the scan before anything is
+        // allocated for it; the entries read before it are kept.
+        let mut oversized = appinfo(APPINFO_V28, &[(9, game)]);
+        oversized.truncate(oversized.len() - 4);
+        oversized.extend_from_slice(&7u32.to_le_bytes());
+        oversized.extend_from_slice(&(MAX_APPINFO_ENTRY + 1).to_le_bytes());
+        let path = root.write("oversized.vdf", oversized);
+        let infos = read_appinfo(&path, &HashSet::from([7, 9]))
+            .expect("an oversized entry ends the scan before it is read");
+        assert!(infos.contains_key(&9) && !infos.contains_key(&7));
+        // A string table that claims too many strings is refused.
+        let mut table = Vec::new();
+        table.extend_from_slice(&APPINFO_V29.to_le_bytes());
+        table.extend_from_slice(&1u32.to_le_bytes());
+        table.extend_from_slice(&20u64.to_le_bytes());
+        table.extend_from_slice(&0u32.to_le_bytes());
+        table.extend_from_slice(&(MAX_STRINGS + 1).to_le_bytes());
+        let path = root.write("strings.vdf", table);
+        let error = read_appinfo(&path, &HashSet::from([7])).unwrap_err();
+        assert!(
+            error.to_string().contains("string table is too large"),
+            "{error}"
+        );
+        // A key index outside the string table drops that entry only.
+        let mut indexed = appinfo(APPINFO_V29, &[(7, game), (9, game)]);
+        // File header 16, appid and size 8, entry header 60, type byte 1.
+        let first_key = 16 + 8 + 60 + 1;
+        indexed[first_key..first_key + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let path = root.write("indexed.vdf", indexed);
+        let infos = read_appinfo(&path, &HashSet::from([7, 9])).unwrap();
+        assert!(!infos.contains_key(&7));
+        assert_eq!(infos.get(&9).unwrap().kind.as_deref(), Some("Game"));
+    }
+
+    #[test]
+    fn art_file_names_from_appinfo_must_be_hashes() {
+        // appinfo.vdf names an icon by its hash. Anything else, such as a
+        // path, must never become a file name.
+        let root = Root::new();
+        root.manifest("", 7, "Game");
+        // Both art fields: clienticon (an .ico) and icon (a .jpg).
+        let outside = root.write("outside.ico", b"ico");
+        root.write("outside.jpg", b"jpg");
+        let named = outside.with_extension("");
+        let named = named.to_str().unwrap();
+        let fields: &[(&str, &str)] = &[("type", "game"), ("clienticon", named), ("icon", named)];
+        root.write("appcache/appinfo.vdf", appinfo(APPINFO_V28, &[(7, fields)]));
+        let games = list(&root.0).unwrap();
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].icon, None);
     }
 }

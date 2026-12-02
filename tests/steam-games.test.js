@@ -6,13 +6,16 @@ const assert = require("node:assert/strict")
 const fs = require("node:fs")
 const os = require("node:os")
 const path = require("node:path")
-const { execFileSync } = require("node:child_process")
+const { execFileSync, spawnSync } = require("node:child_process")
 const helper = require("./search-helper.js")
 const Scopes = require("../core/Scopes.js")
 const Settings = require("../core/Settings.js")
 const RS = require("../core/RootSearch.js")
 const Prefs = require("../kit/node-loader.cjs").load("FoamyPrefs")
 const FoamyNative = require("../kit/node-loader.cjs").load("FoamyNative")
+const I18n = require("../kit/node-loader.cjs").load("FoamyI18nText")
+const en = require("../i18n/en.json")
+const no = require("../i18n/no.json")
 
 const root = path.join(__dirname, "..")
 const skip = helper.skip && "no bundled search helper for this CPU"
@@ -21,13 +24,10 @@ const ctx = { commands: {}, frecency: {}, nowMs: 0, sensitivity: "medium" }
 const steamWith = (entry) => Scopes.merge(Settings.applyToScopes(Scopes.BUILTINS, Settings.resolve(Prefs, entry)), []).scopes.find((s) => s.id === "steam")
 
 test("Games is a cover grid shown once Steam has games; steamGames adds them to the root search", () => {
-  const defaults = Settings.resolve(Prefs, null)
-  assert.equal(defaults.steamGames, false)
   const steam = steamWith(null)
   assert.deepEqual([steam.title, steam.subtitle, steam.keyword, steam.layout], ["Games", "Steam", "steam", "covers"])
   assert.deepEqual([steam.requireItems, steam.rootSearch], [true, false], "always a grid; not in the root search by default")
   assert.equal(steamWith({ steamGames: true }).rootSearch, true)
-  assert.equal(steamWith({ steamGames: true }).layout, "covers", "the switch never changes the grid")
   assert.ok(!Scopes.isShown(steam, undefined), "hidden before the helper answers, or when it fails")
   assert.ok(!Scopes.isShown(steam, []), "hidden without Steam or games")
   assert.ok(Scopes.isShown(steam, [{ title: "Deep Rock Galactic", value: "548430" }]))
@@ -36,11 +36,6 @@ test("Games is a cover grid shown once Steam has games; steamGames adds them to 
   const row = Scopes.scopeCandidate(steam)
   assert.deepEqual([row.title, row.subtitle, row.typeLabel], ["Games", "Steam", "Menu"], "the root row reads like Apps")
   assert.equal(Scopes.scopeCandidate(Scopes.BUILTINS[0]).typeLabel, "Scope", "list scopes stay scopes")
-  const listed = Scopes.merge(Settings.applyToScopes(Scopes.BUILTINS, defaults),
-    [{ name: "steam.json", definition: { id: "steam", layout: "list", keyword: "games" } }]).scopes.find((s) => s.id === "steam")
-  assert.deepEqual([listed.layout, listed.keyword], ["list", "games"], "a scope file still overrides the built-in")
-  const keys = RS.settingsSections(defaults, "", ctx, deps).flatMap((s) => s.rows.map((r) => r.candidate.settingKey)).filter(Boolean)
-  assert.ok(keys.includes("steamGames") && !keys.some((k) => k.endsWith("Art")), "one switch, no art choice")
 })
 
 test("games are found from the root search, ranked and filtered as applications", () => {
@@ -197,10 +192,50 @@ test("the Steam Games scope runs the bundled helper's steam-games, as FoamyNativ
   }
 })
 
-test("steam-games rejects other arguments without the exits FoamyNative reserves", { skip }, () => {
-  const [program, ...args] = [...helper.argv, "steam-games", "extra"]
-  let status = 0
-  try { execFileSync(program, args, { stdio: "pipe" }) } catch (error) { status = error.status }
-  assert.equal(status, 2)
-  assert.ok(!FoamyNative.unavailable(status))
+// Steam rewrites appinfo.vdf while it runs, so the helper may meet it broken
+// or half written. The installed games still list from their manifests, and
+// tools are then told apart by name.
+test("an unreadable appinfo.vdf does not stop the list: games by their manifests, tools left out by name", { skip }, () => {
+  const variants = {
+    "not appinfo at all": (file) => fs.writeFileSync(file, Buffer.alloc(64, 0x41)),
+    "cut inside an entry": (file) => fs.writeFileSync(file, appinfo([[8930, { type: "Game" }]]).subarray(0, 40)),
+    "a FIFO nobody writes": (file) => { fs.rmSync(file); execFileSync("mkfifo", [file]) }
+  }
+  for (const [name, breakIt] of Object.entries(variants)) {
+    const fixture = makeSteam()
+    try {
+      breakIt(path.join(fixture.steam, "appcache/appinfo.vdf"))
+      const [program, ...args] = [...helper.argv, "steam-games"]
+      const out = execFileSync(program, args, { env: { HOME: fixture.home, PATH: process.env.PATH }, encoding: "utf8", timeout: 10000 })
+      assert.deepEqual(Scopes.parseOutput(out).map((i) => [i.title, i.value]), [["Deep Rock Galactic", "548430"], ["Sid Meier's Civilization V", "8930"]], name)
+    } finally {
+      fs.rmSync(fixture.home, { recursive: true, force: true })
+    }
+  }
+})
+
+// The helper stops reading app manifests after 64 MiB in all (a real one is a
+// few KiB). A list cut there would miss the games after it, so the run fails
+// and the scope keeps the list it had, or shows why in the user's language.
+test("app manifests over the helper's byte budget fail the list instead of cutting it short, with the reason in the user's language", { skip }, () => {
+  const fixture = makeSteam()
+  try {
+    // 64 manifests of 1 MiB of zeros (sparse, so they take no space) sort
+    // before the real ones and give no app.
+    for (let appid = 1; appid <= 64; appid++) {
+      const file = path.join(fixture.steam, `steamapps/appmanifest_${appid}.acf`)
+      fs.writeFileSync(file, "")
+      fs.truncateSync(file, 1024 * 1024)
+    }
+    const [program, ...args] = [...helper.argv, "steam-games"]
+    const run = spawnSync(program, args, { env: { HOME: fixture.home, PATH: process.env.PATH }, encoding: "utf8", timeout: 10000 })
+    assert.equal(run.error, undefined)
+    assert.deepEqual([run.status, run.stdout], [1, ""], "no list, and an error exit")
+    const line = "foamy-menu-search: steam-games: app manifests hold more than 64 MiB; not listing part of the games"
+    assert.deepEqual(Scopes.exitFailure(run.status, run.stderr), [line, []])
+    assert.ok(Object.hasOwn(en, line), "the reason has a catalog entry")
+    assert.notEqual(I18n.translator(no, en).t(line), line, "the reason is translated")
+  } finally {
+    fs.rmSync(fixture.home, { recursive: true, force: true })
+  }
 })

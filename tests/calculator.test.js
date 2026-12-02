@@ -13,6 +13,13 @@ const env = {
   zones: { "Asia/Tokyo": 540, "Europe/London": 60, "America/New_York": -240 }
 }
 const result = (q, e) => { const r = C.evaluate(q, e || env); return r && r.result }
+// Two phrasings must give the same answer. Two failed evaluations are both
+// null, so the reference must have an answer for the comparison to mean
+// anything.
+const same = (actual, reference, message = "both phrasings give the same answer") => {
+  assert.notEqual(reference, null, "the reference phrasing has no answer")
+  assert.equal(actual, reference, message)
+}
 
 test("arithmetic, precedence, functions and constants", () => {
   assert.equal(result("2+2"), "4")
@@ -131,7 +138,6 @@ test("one line of context, the shown answer to copy, and a plain form", () => {
   assert.deepEqual([C.evaluate("3 days from now", env).context, C.evaluate("3 days from now", env).contextValues], ["In %1 days", [3]])
   assert.equal(C.evaluate("time in tokyo", env).context, "%1 (%2)")
   assert.equal(C.evaluate("255 to hex", env).context, "Hexadecimal")
-  assert.equal(C.words, undefined, "no number words")
 })
 
 test("answers in the picked language: separators, dates and unit names", () => {
@@ -170,10 +176,11 @@ test("dates: relative, countdowns, bare dates and the language's formats", () =>
   const no = { ...env, decimal: ",", groupSeparator: "\u00a0", dayFirst: true }
   const n = (q) => { const x = C.evaluate(q, no); return x && x.result }
   // Monday 19 October 2026 in this file.
-  assert.equal(n("om 3 dager"), result("3 days from now"))
-  assert.equal(result("in 3 days"), result("3 days from now"))
-  assert.equal(n("om 2 uker og 3 dager"), result("2 weeks 3 days from now"))
-  assert.equal(n("om en uke"), result("1 week from now"))
+  same(n("om 3 dager"), result("3 days from now"))
+  same(result("in 3 days"), result("3 days from now"))
+  same(n("om 1 uke og 3 dager"), result("1 week 3 days from now"))
+  assert.equal(n("om 1 uke og 3 dager"), "Thursday, 29 October 2026 at 4:06 PM")
+  same(n("om en uke"), result("1 week from now"))
   assert.deepEqual([C.evaluate("om 3 dager", no).context, C.evaluate("om 3 dager", no).contextValues], ["In %1 days", [3]])
   assert.equal(n("dager til jul"), "66 days", "jul is Christmas Eve")
   assert.equal(n("hvor mange dager er det igjen til jul"), "66 days")
@@ -184,11 +191,11 @@ test("dates: relative, countdowns, bare dates and the language's formats", () =>
   assert.equal(n("uker til 17. mai"), "30 weeks", "until counts to the next May 17")
   assert.equal(n("dager siden 17. mai"), "155 days", "since counts from the last one")
   assert.equal(result("days since christmas"), "298 days")
-  assert.equal(n("neste fredag"), result("next friday + 0 days"), "a relative day alone is an answer")
-  assert.equal(n("i morgen"), result("tomorrow + 0 days"))
-  assert.equal(n("24. des"), result("dec 24 + 0 days"))
-  assert.equal(n("24.12"), result("dec 24 + 0 days"))
-  assert.equal(result("dec. 24 - today"), result("dec 24 - today"), "a month abbreviation may end in a full stop")
+  same(n("neste fredag"), result("next friday + 0 days"), "a relative day alone is an answer")
+  same(n("i morgen"), result("tomorrow + 0 days"))
+  same(n("24. des"), result("dec 24 + 0 days"))
+  same(n("24.12"), result("dec 24 + 0 days"))
+  same(result("dec. 24 - today"), result("dec 24 - today"), "a month abbreviation may end in a full stop")
   assert.equal(result("jul 24 - today"), "-87 days", "jul with a day is July")
   for (const q of ["fredag", "jul", "mai", "friday"]) assert.equal(C.evaluate(q, no), null, "a bare " + q + " stays a search")
   assert.equal(n("2.5 * 2"), "5", "a decimal point is not a date")
@@ -201,12 +208,14 @@ test("Norwegian words", () => {
   assert.equal(result("20 % av 50"), "10")
   assert.equal(result("90 minutter til timer"), "1.5 hours")
   assert.equal(result("2 time som minutter"), "120 minutes", "time after a number is an hour")
-  assert.equal(result("3 dager fra nå"), result("3 days from now"))
-  assert.equal(result("2 uker siden"), result("2 weeks ago"))
-  assert.equal(result("i morgen + 2 dager"), result("tomorrow + 2 days"))
-  assert.equal(result("neste fredag + 0 dager"), result("next friday + 0 days"))
-  assert.equal(result("tid i tokyo"), result("time in tokyo"))
-  assert.equal(result("100 kroner til usd"), result("100 nok to usd"))
+  same(result("3 dager fra nå"), result("3 days from now"))
+  same(result("2 uker siden"), result("2 weeks ago"))
+  same(result("i morgen + 2 dager"), result("tomorrow + 2 days"))
+  same(result("neste fredag + 0 dager"), result("next friday + 0 days"))
+  same(result("tid i tokyo"), result("time in tokyo"))
+  const nok = { ...env, rates: { ...env.rates, rates: { ...env.rates.rates, NOK: 11.5 } } }
+  assert.equal(result("100 kroner til usd", nok), "$9.76")
+  same(result("100 kroner til usd", nok), result("100 nok to usd", nok))
   assert.equal(C.evaluate("5 fot til cm", env).input, "5 fot til cm", "the typed text is kept")
   assert.deepEqual(C.evaluate("5 fot til cm", env).contextValues, ["5 fot → cm"])
 })
@@ -218,6 +227,81 @@ test("mixed units add up", () => {
   assert.equal(result("1 h 30 min + 45 min"), "2.25 hours")
   assert.match(result("3 days 4 hours from now"), /^Thursday, 22 October 2026 at 8:06 PM$/)
   for (const q of ["2 kg 3", "10 usd 5 usd", "100 °F 3 °C"]) assert.equal(C.evaluate(q, env), null, q)
+})
+
+test("a mixed duration moves the calendar by each part across the DST switch", () => {
+  // New York leaves summer time on Sunday 1 November 2026, between now and
+  // these answers, so a calendar day there is 25 hours long.
+  const no = { ...env, decimal: ",", groupSeparator: " ", dayFirst: true }
+  const n = (q) => { const x = C.evaluate(q, no); return x && x.result }
+  assert.equal(result("17 days from now"), "Thursday, 5 November 2026 at 4:06 PM")
+  for (const q of ["2 weeks 3 days from now", "2 weeks + 3 days from now", "(2 weeks 3 days) from now"]) {
+    assert.equal(result(q), "Thursday, 5 November 2026 at 4:06 PM", q)
+  }
+  assert.equal(n("om 2 uker og 3 dager"), "Thursday, 5 November 2026 at 4:06 PM")
+  assert.equal(result("3 weeks - 3 days from now"), "Friday, 6 November 2026 at 4:06 PM", "a subtracted part moves back")
+  assert.equal(result("1 month 3 days from now"), "Sunday, 22 November 2026 at 4:06 PM", "a month part is a calendar month")
+  assert.equal(result("13 days 3 hours from now"), "Sunday, 1 November 2026 at 7:06 PM", "the hours are exact after the calendar days")
+  assert.equal(result("now + 2 weeks 3 days"), "Thursday, 5 November 2026 at 4:06 PM")
+  for (const q of ["now - -(2 weeks 3 days)", "-(2 weeks 3 days) ago"]) {
+    assert.equal(result(q), "Thursday, 5 November 2026 at 4:06 PM", "a negated sum keeps its parts: " + q)
+  }
+  for (const q of ["13.5 days 12 hours from now", "1.5 weeks 3.5 days from now"]) {
+    assert.equal(result(q), "Monday, 2 November 2026 at 4:06 PM", "a sum of whole calendar units moves the calendar: " + q)
+  }
+  assert.equal(result("2 weeks 3 days to days"), "17 days", "a converted sum is one quantity")
+  assert.equal(C.evaluate("2 hours 1 workday from now", env), null, "a work-day part is not a calendar day")
+})
+
+test("a month or year move to a month without that day lands on the month's last day", () => {
+  for (const [q, answer] of [
+    ["2026-01-31 + 1 month", "Saturday, 28 February 2026"],
+    ["2026-01-29 + 1 month", "Saturday, 28 February 2026"],
+    ["2026-01-30 + 1 month", "Saturday, 28 February 2026"],
+    ["2028-01-31 + 1 month", "Tuesday, 29 February 2028"],
+    ["2026-03-31 - 1 month", "Saturday, 28 February 2026"],
+    ["2026-03-31 + 1 month", "Thursday, 30 April 2026"],
+    ["2026-12-31 + 2 months", "Sunday, 28 February 2027"],
+    ["2028-02-29 + 1 year", "Wednesday, 28 February 2029"],
+    ["2028-02-29 - 1 year", "Sunday, 28 February 2027"],
+    // A month that has the day keeps it.
+    ["2028-02-29 + 4 years", "Sunday, 29 February 2032"],
+    ["2026-01-15 + 1 month", "Sunday, 15 February 2026"]
+  ]) {
+    assert.equal(result(q), answer, q)
+  }
+  const jan31 = { ...env, nowMs: Date.UTC(2026, 0, 31, 21, 6), localOffset: -300 }
+  assert.equal(result("1 month from now", jan31), "Saturday, 28 February 2026 at 4:06 PM", "the time of day stays")
+})
+
+test("parts of one calendar unit that cancel do not move the date", () => {
+  // From 31 January, a month forward lands on 28 February and a month back
+  // from there on 28 January: the parts must add up before the date moves.
+  for (const q of ["2026-01-31 + (1 month - 1 month + 1 day)", "2026-01-31 + (1 month 1 day - 1 month)",
+    "2026-01-31 + (1 year - 12 months + 1 day)"]) {
+    assert.equal(result(q), "Sunday, 1 February 2026", q)
+  }
+  assert.equal(result("2028-02-29 + (1 year - 12 months + 1 day)"), "Wednesday, 1 March 2028", "a whole year is 12 months")
+  assert.equal(result("2026-01-31 + (2 months - 1 month + 1 day)"), "Sunday, 1 March 2026", "the rest of a unit still moves once")
+  assert.equal(result("2026-01-31 + (1 hour - 1 hour + 1 month - 1 month + 1 day)"), "Sunday, 1 February 2026")
+  // New York enters summer time on Sunday 8 March 2026, and 02:30 does not
+  // exist that night: a week forward lands on 03:30, and 7 days back from
+  // there keeps 03:30. A whole week is 7 days, so the two cancel first.
+  const march = { ...env, nowMs: Date.UTC(2026, 2, 1, 7, 30), localOffset: -300 }
+  for (const q of ["now + (1 week - 7 days + 1 hour)", "now + (7 days - 1 week + 1 hour)", "now + (1 week + 1 hour - 7 days)"]) {
+    assert.equal(result(q, march), "Sunday, 1 March 2026 at 3:30 AM", q)
+  }
+  assert.equal(result("now + (2 weeks - 7 days)", march), "Sunday, 8 March 2026 at 3:30 AM", "the rest of the weeks still moves once")
+  // New York leaves summer time on Sunday 1 November 2026: 01:30 comes
+  // twice. A part that cancels to zero must not move the time from one
+  // 01:30 to the other, so the hour is added to the 01:30 it started from.
+  for (const [first, offset, answer] of [[Date.UTC(2026, 10, 1, 5, 30), -240, "1:30 AM"], [Date.UTC(2026, 10, 1, 6, 30), -300, "2:30 AM"]]) {
+    const autumn = { ...env, nowMs: first, localOffset: offset }
+    assert.equal(result("now + 1 hour", autumn), "Sunday, 1 November 2026 at " + answer)
+    for (const q of ["now + (1 day - 1 day + 1 hour)", "now + (1 week - 7 days + 1 hour)", "now + (1 month - 1 month + 1 hour)"]) {
+      assert.equal(result(q, autumn), "Sunday, 1 November 2026 at " + answer, q + " from the 01:30 at UTC" + offset / 60)
+    }
+  }
 })
 
 test("work time follows workHoursPerDay and remToPxRate is configurable", () => {
@@ -255,6 +339,15 @@ test("history is newest first, unique, pruned after 90 days and capped", () => {
   let big = []
   for (let i = 0; i < C.HISTORY_LIMIT + 5; i++) big = C.pushHistory(big, { id: String(i), query: "q" + i, result: "", copy: "", kind: "math" }, NOW)
   assert.equal(big.length, C.HISTORY_LIMIT)
+})
+
+test("history entries edited to something other than an object are left out", () => {
+  const kept = { id: "1", query: "2+2", result: "4", copy: "4", kind: "math", createdAt: NOW }
+  const edited = [null, 5, "x", kept]
+  assert.deepEqual(C.filterHistory(edited, ""), [kept])
+  assert.deepEqual(C.filterHistory(edited, "4"), [kept])
+  const pushed = C.pushHistory(edited, { id: "2", query: "3*3", result: "9", copy: "9", kind: "math" }, NOW)
+  assert.deepEqual(pushed.map((e) => e.id), ["2", "1"])
 })
 
 test("root search puts the Calculator section first; ↵ copies, Ctrl ↵ pastes", () => {

@@ -22,7 +22,15 @@
 
 var ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,39}$/
 var KEYWORD_PATTERN = /^[^\s]{1,32}$/
+// Items a list or command scope keeps: with ASCII texts at MAX_TEXT that is a
+// list of about 8.07 MB, inside the search helper's 8 MiB request line
+// (core/FleaSearch.js). A scope that runs the bundled helper's SSH host list
+// (the SSH scope, unless a scope file gives it another command) keeps
+// MAX_SSH_HOSTS (maxItems()): the helper lists up to that many hosts and
+// fails a config with more (MAX_HOSTS in search/src/ssh_hosts.rs), so that
+// list is never cut here.
 var MAX_ITEMS = 5000
+var MAX_SSH_HOSTS = 10000
 var MAX_TEXT = 512
 var DEFAULT_TIMEOUT_MS = 10000
 // A scope without icon or iconName gets a search glyph (Nerd Font md-magnify).
@@ -44,10 +52,12 @@ var MAX_OUTPUT = 8 * 1024 * 1024
 // line reader keeps a line until its newline arrives, so the cap has to sit
 // in front of it: `head -c` closes the pipe at MAX_OUTPUT bytes and the
 // command dies of SIGPIPE on its next write, which pipefail reports as exit
-// 141 (CAPPED_EXIT). The TERM trap keeps bash, timeout's direct child, alive
-// until the pipeline ends, so a command that ignores SIGTERM still gets
-// timeout's SIGKILL; bash resets the trap in what it runs.
-var CAPPED_SCRIPT = 'trap : TERM; set -o pipefail; "$@" | head -c ' + MAX_OUTPUT
+// 141 (CAPPED_EXIT). timeout sends its SIGKILL only while bash, its direct
+// child, runs, so the TERM trap keeps bash alive until the pipeline ends and
+// KILL_AFTER longer, then SIGKILLs the group itself: a child that ignores
+// SIGTERM ends also when the command died of it. bash resets the trap in what
+// it runs.
+var CAPPED_SCRIPT = 'trap "sleep ' + KILL_AFTER + '; kill -KILL 0" TERM; set -o pipefail; "$@" | head -c ' + MAX_OUTPUT
 var CAPPED_EXIT = 141
 // Characters of a command scope's stderr kept for its failure message.
 var MAX_STDERR = 4096
@@ -79,6 +89,10 @@ function isNativeCommand(argv) {
   return !!argv && argv.length > 5 && argv[0] === "bash" && argv[1] === "-c" && argv[2] === NATIVE_SCRIPT
 }
 
+// The SSH scope's source: every concrete Host in ~/.ssh/config and its
+// Includes, from the bundled helper (search/src/ssh_hosts.rs).
+var SSH_HOSTS_COMMAND = nativeCommand("foamy-menu-search", ["ssh-hosts"])
+
 var BUILTINS = [
   {
     id: "ssh",
@@ -90,8 +104,7 @@ var BUILTINS = [
     itemsTitle: "Hosts",
     placeholder: "Search hosts or type user@host…",
     emptyText: "No hosts in ~/.ssh/config",
-    // Every concrete Host in ~/.ssh/config and its Includes (search/src/ssh_hosts.rs).
-    source: { type: "command", command: nativeCommand("foamy-menu-search", ["ssh-hosts"]) },
+    source: { type: "command", command: SSH_HOSTS_COMMAND.slice() },
     open: ["omarchy-launch-tui", "--app-id=TUI.tile", "{plugin}/bin/foamy-ssh-connect", "{value}"],
     openTitle: "Connect",
     valuePattern: SSH_HOST_PATTERN,
@@ -396,17 +409,26 @@ function matchKeyword(scopes, query) {
   return null
 }
 
+// The items a scope keeps of a run's output: MAX_SSH_HOSTS when it runs the
+// bundled helper's SSH host list, MAX_ITEMS for any other command, also one
+// a scope file gives the SSH scope.
+function maxItems(scope) {
+  var command = scope && scope.source ? scope.source.command : null
+  return JSON.stringify(command) === JSON.stringify(SSH_HOSTS_COMMAND) ? MAX_SSH_HOSTS : MAX_ITEMS
+}
+
 // Command output: one item per line,
 // "title<TAB>value<TAB>subtitle<TAB>icon<TAB>cover"; value defaults to the
 // title, the rest may be left out. icon is an image file or an icon name,
 // cover an image file (absolute paths; anything else is dropped). Blank and
-// over-long lines are skipped; at most MAX_ITEMS items, duplicate values kept
-// once.
-function parseOutput(output) {
+// over-long lines are skipped; at most max items (MAX_ITEMS when not given),
+// duplicate values kept once.
+function parseOutput(output, max) {
+  var limit = max || MAX_ITEMS
   var lines = String(output || "").split("\n")
   var items = []
   var seen = Object.create(null)
-  for (var i = 0; i < lines.length && items.length < MAX_ITEMS; i++) {
+  for (var i = 0; i < lines.length && items.length < limit; i++) {
     var line = lines[i].replace(/\r$/, "")
     if (!line.trim() || line.length > MAX_TEXT * 5) continue
     var parts = line.split("\t")
@@ -570,22 +592,23 @@ function bounded(argv, ms) {
   return ["timeout", "--kill-after=" + KILL_AFTER, String(seconds) + "s"].concat(argv)
 }
 
-// Whether a bounded() command ended at its deadline: timeout exits 124 once
-// the SIGTERM ended it, or is itself SIGKILLed (a crash, code 9) when the
-// command outlived the SIGTERM.
+// Whether a bounded() command ended at its deadline: the SIGKILL KILL_AFTER
+// past it (timeout's or CAPPED_SCRIPT's) ends timeout too, a crash with
+// code 9.
 function timedOut(exitCode, exitStatus, elapsedMs, ms) {
-  return elapsedMs >= ms && (exitStatus === 0 ? exitCode === 124 : exitCode === 9)
+  return elapsedMs >= ms && exitStatus !== 0 && exitCode === 9
 }
 
-// The short failure message for a command scope's non-zero exit: the first
-// non-blank stderr line (timeout's own "timeout: " prefix dropped from its
+// The short failure for a command scope's non-zero exit, as [text, values]
+// for the launcher's catalogs: the first non-blank stderr line as the
+// command wrote it (timeout's own "timeout: " prefix dropped from its
 // "failed to run command" report, and the capped() wrapper's
 // "foamy-scope: line 1: " from bash's "command not found"), else the exit
 // code.
 function exitFailure(exitCode, stderr) {
   var line = String(stderr || "").split("\n").filter(function(l) { return l.trim() })[0] || ""
   line = line.replace(/^timeout: (failed to run command)/, "$1").replace(/^foamy-scope: [^:]* [0-9]+: /, "")
-  return (line || ("exited with code " + exitCode)).slice(0, 200)
+  return line ? [line.slice(0, 200), []] : ["exited with code %1", [exitCode]]
 }
 
 // One argv with {value}, {query} and {plugin} substituted inside each argument.
@@ -661,7 +684,7 @@ function historyOverflow(scope, visits, max) {
   var keys = Object.keys(visits || {}).filter(function(k) { return k.indexOf(prefix) === 0 })
   var limit = max === undefined ? MAX_HISTORY : max
   if (keys.length <= limit) return []
-  keys.sort(function(a, b) { return (visits[a].openedAt || 0) - (visits[b].openedAt || 0) })
+  keys.sort(function(a, b) { return ((visits[a] || {}).openedAt || 0) - ((visits[b] || {}).openedAt || 0) })
   return keys.slice(0, keys.length - limit)
 }
 
@@ -707,6 +730,7 @@ if (typeof module !== "undefined") {
     parseFile: parseFile,
     merge: merge,
     matchKeyword: matchKeyword,
+    maxItems: maxItems,
     parseOutput: parseOutput,
     itemId: itemId,
     typedId: typedId,

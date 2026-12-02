@@ -9,7 +9,6 @@ import "../core/Rows.js" as Rows
 import "../core/Scopes.js" as Scopes
 import "../core/QueryEdit.js" as QueryEdit
 import "../kit"
-import "../services"
 
 // The shell's own full-screen overlay (qs.Ui.OverlayWindow, as the stock
 // menu uses): a fresh layer surface on the focused monitor each time it is
@@ -99,6 +98,15 @@ OverlayWindow {
   property bool aboutOpen: false
   property var aboutRows: []
   property var alert: null
+  readonly property bool selectionHeld: window.actionPanelOpen || window.alert !== null
+  property int heldRevision: 0
+
+  onSelectionHeldChanged: {
+    if (window.selectionHeld)
+      window.heldRevision = window.backend.candidatesRevision
+    else if (window.shown && window.heldRevision !== window.backend.candidatesRevision)
+      window.rebuild(false)
+  }
 
   // Navigation bindings (ref 04 §2.8): emacs moves with Ctrl+N (Ctrl+P is the
   // dropdown); vim-motions with Ctrl+J/K, which moves the action panel to
@@ -113,12 +121,23 @@ OverlayWindow {
   }
 
   readonly property bool atRoot: window.stack.length === 1
-  readonly property bool compact: window.general.windowMode === "compact" && window.atRoot && !window.query
+  // Compact mode shows only the search field until there is more to show:
+  // typed text, or a toast. The toast is in the footer, and its Ctrl T
+  // actions open above it, so the whole card shows while it is up.
+  readonly property bool compact: window.general.windowMode === "compact" && window.atRoot && !window.query && !window.toast
   // The scope on screen: whether its items loaded, its failure, texts and layout.
   readonly property var scopeState: {
     window.backend.candidatesRevision
     return window.view.kind === "scope" ? window.backend.scopeState(window.view.scopeId) : null
   }
+  // A scope state whose load failed with no items to show instead: its empty
+  // view says why. emptyText calls this on the state it read, not on
+  // scopeFailed: when the view changes, emptyText can run before
+  // scopeFailed is updated.
+  function failedLoad(s) {
+    return !!s && !!s.failure && !s.loaded
+  }
+  readonly property bool scopeFailed: window.failedLoad(window.scopeState)
   // The Apps view lays the same rows out as an icon grid, and so does a scope
   // whose layout is "icons" or "covers" (Steam Games).
   readonly property bool gridView: window.view.kind === "apps" || (!!window.scopeState && window.scopeState.layout !== "list")
@@ -138,8 +157,8 @@ OverlayWindow {
     if (!window.backend.ready)
       return [window.t("Loading…"), ""]
     var s = window.scopeState
-    if (s && s.failure && !s.loaded)
-      return [window.t("Could not load %1", [window.view.title]), s.failure]
+    if (window.failedLoad(s))
+      return [window.t("Could not load %1", [window.view.title]), window.t(s.failure, s.failureValues)]
     if (s && !s.loaded)
       return [window.t("Loading…"), ""]
     if (s && !window.query)
@@ -340,6 +359,7 @@ OverlayWindow {
     return {
       rowKind: kind,
       itemId: String(c.id || ""),
+      shownMenuIdentity: c.menuIdentity || "",
       title: String(c.title || ""),
       subtitle: String(c.subtitle || ""),
       glyph: String(c.glyph || ""),
@@ -456,12 +476,15 @@ OverlayWindow {
       return
     if (index !== undefined && index >= 0)
       window.select(index)
-    if (!window.selectedRow)
+    // Closing Actions can refresh the rows. Dispatch the row the user saw.
+    const row = window.selectedRow
+    if (!row)
       return
     window.actionPanelOpen = false
     window.request({
-      id: window.selectedRow.itemId,
+      id: row.itemId,
       action: actionId,
+      shownMenuIdentity: row.shownMenuIdentity,
       query: window.query
     })
   }
@@ -780,11 +803,12 @@ OverlayWindow {
     return false
   }
 
-  // Paste reads the clipboard out of process (services/ClipboardReader.qml),
+  // Paste reads the clipboard out of process (the kit's FoamyClipboard),
   // never through Qt, so the text arrives later. editRevision counts every
   // change a paste could land in the wrong place after: the query, the
-  // cursor, the view, the action panel opening or closing, and a popup
-  // filter edit (handlePopupKey).
+  // cursor, the view, a popup (the action panel, the filter list, the toast
+  // actions, About) opening or closing, and a popup filter edit
+  // (handlePopupKey).
   // A paste keeps the revision it started at (pasteRevision, -1 for none);
   // a result that finds another one, or the launcher closed, is dropped, so
   // a slow clipboard never overwrites newer typing, even typing since undone.
@@ -793,12 +817,15 @@ OverlayWindow {
   onCursorPosChanged: window.editRevision++
   onViewChanged: window.editRevision++
   onActionPanelOpenChanged: window.editRevision++
+  onDropdownOpenChanged: window.editRevision++
+  onToastPanelOpenChanged: window.editRevision++
+  onAboutOpenChanged: window.editRevision++
 
   function pasteClipboard() {
     if (clipboardReader.busy)
       return
     window.pasteRevision = window.editRevision
-    clipboardReader.start()
+    clipboardReader.start(false)
   }
 
   function cancelPaste() {
@@ -813,11 +840,14 @@ OverlayWindow {
     return current
   }
 
+  // The text goes where typed text goes: into the filter of the open popup
+  // list, in handleKey's order, else into the search field.
   function insertPaste(text) {
     if (!window.takePaste() || !text)
       return
-    if (window.actionPanelOpen)
-      actionPanel.item.filter += text
+    var list = (window.dropdownOpen ? dropdown.item : window.toastPanelOpen ? toastPanel.item : window.actionPanelOpen ? actionPanel.item : null) as ActionPanel
+    if (list)
+      list.filter += text
     else {
       if (window.view.kind === "alias")
         text = text.replace(/\s/g, "")
@@ -830,9 +860,8 @@ OverlayWindow {
       window.showToast("failure", message)
   }
 
-  ClipboardReader {
+  FoamyClipboard {
     id: clipboardReader
-    pluginDir: window.backend.pluginDir
     onRead: function (text) {
       window.insertPaste(text)
     }
@@ -857,9 +886,11 @@ OverlayWindow {
 
   function setZoom(value) {
     var z = Math.round(Math.max(0.8, Math.min(1.5, value)) * 10) / 10
-    window.backend.callSync("settings.updateGeneralSettings", {
+    var r = window.backend.callSync("settings.updateGeneralSettings", {
       uiZoom: z
     })
+    if (!r.ok)
+      window.showToast("failure", r.error)
   }
 
   function handleEscape(shift) {
@@ -987,16 +1018,16 @@ OverlayWindow {
       window.openSettings()
       return true
     }
-    // Ctrl+V, Ctrl+Shift+V (the terminal habit) and Shift+Insert paste.
-    var meta = (event.modifiers & Qt.MetaModifier) !== 0
-    if ((key === Qt.Key_V && ctrl && !alt && !meta) || (key === Qt.Key_Insert && shift && !ctrl && !alt && !meta)) {
-      window.pasteClipboard()
-      return true
-    }
-
     if (window.aboutOpen) {
       if (ctrl && shift && key === Qt.Key_K)
         window.aboutOpen = false
+      return true
+    }
+    // Ctrl+V, Ctrl+Shift+V (the terminal habit) and Shift+Insert paste, into
+    // an open list's filter or the search field (insertPaste).
+    var meta = (event.modifiers & Qt.MetaModifier) !== 0
+    if ((key === Qt.Key_V && ctrl && !alt && !meta) || (key === Qt.Key_Insert && shift && !ctrl && !alt && !meta)) {
+      window.pasteClipboard()
       return true
     }
     if (window.dropdownOpen) {
@@ -1158,7 +1189,7 @@ OverlayWindow {
         return true
       }
       if (ctrl && key >= Qt.Key_1 && key <= Qt.Key_9) {
-        var target = window.nthItem(key - Qt.Key_0)
+        const target = window.nthItem(key - Qt.Key_0)
         if (target >= 0)
           window.perform("open", target)
         return true
@@ -1187,7 +1218,7 @@ OverlayWindow {
         window.showToast("failure", data.error)
     }
     function onCandidatesRevisionChanged() {
-      if (window.shown && !window.actionPanelOpen && !window.alert)
+      if (window.shown && !window.selectionHeld)
         window.rebuild(false)
     }
     // Exchange rates or zone offsets arrived: re-evaluate a calculation on screen.
@@ -1555,6 +1586,7 @@ OverlayWindow {
 
       Column {
         anchors.centerIn: parent
+        width: parent.width - window.px(32)
         spacing: window.px(8)
         visible: window.editing || rows.count === 0
 
@@ -1574,13 +1606,19 @@ OverlayWindow {
           font.family: window.look.fontFamily
           font.pixelSize: Math.round(Style.font.title * window.zoom)
         }
+        // A failure's reason can be longer than the card is wide (a helper's
+        // limit, a command's stderr): it wraps instead of running past it.
+        // It is an error, so it takes the readable error colour (DESIGN.md); any
+        // other detail is a muted hint.
         Text {
-          anchors.horizontalCenter: parent.horizontalCenter
+          width: parent.width
+          horizontalAlignment: Text.AlignHCenter
+          wrapMode: Text.Wrap
           textFormat: Text.PlainText
           text: window.emptyText[1]
           visible: text.length > 0
-          color: window.look.foreground
-          opacity: 0.55
+          color: window.scopeFailed ? FoamyPalette.onSurface(FoamyPalette.error, window.look.background) : window.look.foreground
+          opacity: window.scopeFailed ? 1 : 0.55
           font.family: window.look.fontFamily
           font.pixelSize: Math.round(Style.font.bodySmall * window.zoom)
         }
@@ -1608,18 +1646,21 @@ OverlayWindow {
       }
 
       Row {
+        id: footerStatusRow
         anchors.left: parent.left
         anchors.leftMargin: window.px(16)
         anchors.verticalCenter: parent.verticalCenter
         spacing: window.px(8)
 
         Text {
+          id: footerIcon
           anchors.verticalCenter: parent.verticalCenter
           textFormat: Text.PlainText
           text: window.toast ? (window.toast.style === "failure" ? "\uf071" : "\uf00c") : window.brandIcon
           font.family: window.toast ? window.look.fontFamily : window.brandFont
           font.pixelSize: window.toast ? window.px(12) : window.px(11)
-          color: window.toast && window.toast.style === "failure" ? Commons.Color.urgent : window.look.accent
+          // On the footer's fill.
+          color: window.toast && window.toast.style === "failure" ? FoamyPalette.onSurface(FoamyPalette.error, Qt.tint(window.look.background, footer.color)) : window.look.accent
         }
         Text {
           id: footerStatus
@@ -1629,11 +1670,15 @@ OverlayWindow {
           color: window.look.foreground
           opacity: window.toast ? 0.9 : 0.6
           elide: Text.ElideRight
-          width: Math.min(implicitWidth, footer.width / 2)
+          // Half the footer at most, and it ends (with the Ctrl T hint) a
+          // margin before the actions on the right, which a narrow card
+          // leaves less than half for.
+          width: Math.max(0, Math.min(implicitWidth, footer.width / 2, footerActions.x - footerStatusRow.anchors.leftMargin * 2 - footerIcon.width - footerStatusRow.spacing - (footerCopyHint.visible ? footerCopyHint.width + footerStatusRow.spacing : 0)))
           font.family: window.look.fontFamily
           font.pixelSize: Math.round(Style.font.bodySmall * window.zoom)
         }
         KeyHint {
+          id: footerCopyHint
           visible: !!window.toast && window.toast.actions.length > 0
           anchors.verticalCenter: parent.verticalCenter
           keys: "Ctrl T"

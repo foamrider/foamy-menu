@@ -12,9 +12,9 @@ How the lists are made:
 
 ## `foamy-menu-search`
 
-- `bin/aarch64/foamy-menu-search`: sha256 `8d54770ddcc51b0393016fef558fe6e4acdf94cd88472912d99aeb6e6c9780c6`
-- `bin/x86_64/foamy-menu-search`: sha256 `958f3c5ca4221843a00f0e0f14dd7be84fcc18475ac687a6a8cdb084af1a4db8`
-- `search/native.pin`: source `9d18f4664d7a1d5a95f1485b8d859dfc332f0b9a506446fcb5b0606f35afe519`, toolchain 1.99.1
+- `bin/aarch64/foamy-menu-search`: sha256 `295c3000cc8508c769d30fa8f72a641d2e583b05d7595b38160a473ac31023d9`
+- `bin/x86_64/foamy-menu-search`: sha256 `613667bce58e40a916e88a04e7630a667d66dab0d863d2f32e7ad15df18501c9`
+- `search/native.pin`: source `5d7f5b7c9534432bc3e4584e5f7940a280183c319b7eb4a242a891b8a67d3898`, toolchain 1.99.1
 
 ### Crates linked into `foamy-menu-search`
 
@@ -34,7 +34,7 @@ First-party crates (not third-party code, listed for completeness):
 
 | Crate | Version | Source | License | Arches | Notices |
 |---|---|---|---|---|---|
-| foamy-helper | 0.1.2 | `kit/rust/foamy-helper/` (foamy-kit, vendored) | MIT | both | [N4](#n4) |
+| foamy-helper | 0.1.3 | `kit/rust/foamy-helper/` (foamy-kit, vendored) | MIT | both | [N4](#n4) |
 | foamy-menu-search | 0.1.0 | `search/` (this plugin) | MIT | both | `LICENSE` |
 
 ### Toolchain code linked into `foamy-menu-search`
@@ -311,7 +311,7 @@ Copyright 2014 The Rust Project Developers. See the COPYRIGHT
 
 ### N4
 
-Shipped by: foamy-helper 0.1.2 (foamy-kit's LICENSE).
+Shipped by: foamy-helper 0.1.3 (foamy-kit's LICENSE).
 
 ```text
 MIT License
