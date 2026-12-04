@@ -254,9 +254,18 @@ run, about 10 ms, when the launcher starts and each time it opens, so a newly
 installed game shows up). It finds Steam in `~/.steam/steam`,
 `~/.local/share/Steam` or the Flatpak's folder, reads every library in
 `steamapps/libraryfolders.vdf` and its `appmanifest_*.acf` files, and takes
-from `appcache/appinfo.vdf` what each app is (tools such as Proton and the
+from Steam's app info what each app is (tools such as Proton and the
 Steam Linux Runtime are left out) and its high-resolution icon
-(`steam/games/<hash>.ico`). Covers come from Steam's own cache,
+(`steam/games/<hash>.ico`). The app info is the folder `appcache/appinfo/`
+(`appinfo_00.vdf` … `appinfo_ff.vdf`) of current Steam clients, then, for
+apps it lacks, the file `appcache/appinfo.vdf` of older ones. A file there
+that cannot be read or is not in the expected form is left out without a
+message; its games are still listed. Of each file in the folder only the
+index, the string table and the entries of installed games are read, at most
+64 MiB from the folder in one run (`appcache/appinfo.vdf` has its own limits).
+A game whose entry would pass that is looked up in `appcache/appinfo.vdf`
+when that file is present; without an entry there it has no `.ico` and shows
+the small JPEG icon from Steam's cache when that exists. Covers come from Steam's own cache,
 `appcache/librarycache/<appid>/`, so a game shows its cover once Steam has
 shown it. Only installed games are listed. `FOAMY_STEAM_ROOT` names another
 Steam folder (for tests).
