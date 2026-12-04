@@ -136,6 +136,43 @@ function appinfo(apps) {
   return Buffer.concat(parts)
 }
 
+// One app info shard of a current client (appcache/appinfo/appinfo_XX.vdf):
+// a 44-byte header, 80-byte index entries, the string table, then each app's
+// SHA-1 and appinfo/common/{fields}, keyed by string-table indexes.
+function shard(apps) {
+  const table = []
+  const key = (name) => {
+    if (!table.includes(name)) table.push(name)
+    const index = Buffer.alloc(4)
+    index.writeUInt32LE(table.indexOf(name))
+    return index
+  }
+  const cstr = (s) => Buffer.concat([Buffer.from(s, "utf8"), Buffer.from([0])])
+  const index = []
+  const data = []
+  let offset = 0
+  for (const [appid, fields] of apps) {
+    const blob = Buffer.concat([
+      Buffer.alloc(20, 0xbb),
+      Buffer.from([0x00]), key("appinfo"), Buffer.from([0x00]), key("common"),
+      ...Object.entries(fields).flatMap(([k, v]) => [Buffer.from([0x01]), key(k), cstr(v)]),
+      Buffer.from([0x08, 0x08, 0x08])
+    ])
+    const entry = Buffer.alloc(80, 0xaa)
+    entry.writeUInt32LE(appid, 0)
+    entry.writeUInt32LE(offset, 4)
+    entry.writeUInt32LE(blob.length, 8)
+    index.push(entry)
+    data.push(blob)
+    offset += blob.length
+  }
+  const strings = Buffer.concat(table.map(cstr))
+  const header = Buffer.alloc(44, 0xcc)
+  const lengths = [0x0756442a, 1, 0, 256, apps.length, 80 * apps.length, table.length, strings.length, offset]
+  lengths.forEach((value, i) => header.writeUInt32LE(value, 4 * i))
+  return Buffer.concat([header, ...index, strings, ...data])
+}
+
 function makeSteam() {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "foamy-steam-"))
   const steam = path.join(home, ".local/share/Steam")
@@ -187,6 +224,28 @@ test("the Steam Games scope runs the bundled helper's steam-games, as FoamyNativ
     } finally {
       fs.rmSync(empty, { recursive: true, force: true })
     }
+  } finally {
+    fs.rmSync(fixture.home, { recursive: true, force: true })
+  }
+})
+
+test("a current Steam client keeps app info in shards: games get their client icon from them", { skip }, () => {
+  const fixture = makeSteam()
+  try {
+    // No appinfo.vdf; the apps are spread over the shards, next to a file that is not one.
+    fs.rmSync(path.join(fixture.steam, "appcache/appinfo.vdf"))
+    const dir = path.join(fixture.steam, "appcache/appinfo")
+    fs.mkdirSync(dir)
+    fs.writeFileSync(path.join(dir, "appinfo_00.vdf"), shard([[8930, { type: "Game", icon: HASH_B }], [228980, { type: "Config" }]]))
+    fs.writeFileSync(path.join(dir, "appinfo_83.vdf"), shard([[440, { type: "game" }], [548430, { type: "game", clienticon: HASH_A }]]))
+    fs.writeFileSync(path.join(dir, "appinfo_8.vdf"), shard([[548430, { type: "Tool" }]]))
+    const out = execFileSync(helper.argv[0], [...helper.argv.slice(1), "steam-games"], { env: { HOME: fixture.home, PATH: process.env.PATH }, encoding: "utf8", timeout: 10000 })
+    const real = fs.realpathSync(fixture.steam)
+    const at = (file) => path.join(real, path.relative(fixture.steam, file))
+    assert.deepEqual(Scopes.parseOutput(out), [
+      { title: "Deep Rock Galactic", value: "548430", subtitle: "", icon: at(fixture.art.ico), cover: at(fixture.art.capsule) },
+      { title: "Sid Meier's Civilization V", value: "8930", subtitle: "", icon: at(fixture.art.small), cover: at(fixture.art.cover) }
+    ])
   } finally {
     fs.rmSync(fixture.home, { recursive: true, force: true })
   }

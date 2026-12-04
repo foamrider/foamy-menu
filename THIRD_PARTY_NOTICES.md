@@ -12,9 +12,9 @@ How the lists are made:
 
 ## `foamy-menu-search`
 
-- `bin/aarch64/foamy-menu-search`: sha256 `295c3000cc8508c769d30fa8f72a641d2e583b05d7595b38160a473ac31023d9`
-- `bin/x86_64/foamy-menu-search`: sha256 `613667bce58e40a916e88a04e7630a667d66dab0d863d2f32e7ad15df18501c9`
-- `search/native.pin`: source `edabfaffec569f34b8bb96a1c884eee2fba244feaa0f22744e6e2cd7273d19e3`, toolchain 1.99.1
+- `bin/aarch64/foamy-menu-search`: sha256 `4ea00a109aa12d28c6f02ec9f3b4f2a8d0b5cd3c36f475fb72f85f3a1dfb05b7`
+- `bin/x86_64/foamy-menu-search`: sha256 `6766a64e6068a1d7514f024693dfb7b69fca74dd3d4281543eb5dc0ac595f3bb`
+- `search/native.pin`: source `451bc33cb0e4cd70bf9e9edca1eb1b05b831e3fa1549d84a69a1a4586f4e1d32`, toolchain 1.99.1
 
 ### Crates linked into `foamy-menu-search`
 
