@@ -7,13 +7,14 @@ const vm = require("node:vm")
 const { spawnSync } = require("node:child_process")
 const { fileURLToPath, pathToFileURL } = require("node:url")
 const OmarchyMenu = require("../core/OmarchyMenu.js")
+const RootSearch = require("../core/RootSearch.js")
 const { isolatedQs } = require("./qs-sandbox.js")
 
 const sourcePath = path.join(__dirname, "../services/OmarchyMenuSource.qml")
 const text = fs.readFileSync(sourcePath, "utf8")
 // Guard maps have no prototype; compare their entries.
 const guardValues = (g) => ({ when: { ...g.when }, checked: { ...g.checked }, disabled: { ...g.disabled } })
-const methods = ["createGuardCompiler", "guardItems", "compileGuards", "guardKeys", "finishGuards", "bounded", "refresh"]
+const methods = ["createGuardCompiler", "guardItems", "compileGuards", "guardKeys", "finishGuards", "bounded", "refresh", "rebuild"]
 
 // QML block sample: "  function refresh() {\n  }". With `from`, the first
 // block after that text.
@@ -60,7 +61,7 @@ function harness(factory = () => ({ compile: () => "stock-script", destroy() {} 
   const messages = []
   const source = {
     omarchyPath: '/opt/omarchy space "double" \'single\' #percent%', commandTimeout: "10s",
-    guardCompiler: null, tree: sampleTree(), guards: { previous: true }, revision: 7,
+    guardCompiler: null, tree: sampleTree(), guards: OmarchyMenu.parseGuardOutput(""), revision: 7,
     message: (...args) => messages.push(args), providerMenus: () => [], startNextProvider() {}
   }
   const guardProc = { running: false, collected: "", requestTree: null, expectedGuards: [] }
@@ -293,6 +294,103 @@ test("exit zero with missing or malformed rows retains previous guards", () => {
   assert.equal(empty.source.guards, previous)
 })
 
+for (const owner of ["base", "variant", "baseParent", "variantParent"]) {
+  for (const guard of ["when", "disabled"]) {
+    test("Alt waits for the new tree's " + guard + " guard on " + owner, () => {
+      const h = harness()
+      const menu = {
+        base: { parent: "baseParent", action: "a", alt: "variant" },
+        variant: { parent: "variantParent", action: "b" },
+        baseParent: {}, variantParent: {},
+        plain: { action: "c", alt: "other" }, other: { action: "d", checked: "true" }
+      }
+      const passed = owner + (guard === "when" ? ":w:1" : ":d:0") + "\nother:c:1\n"
+      function rebuild(expression) {
+        menu[owner][guard] = expression
+        h.source.defaultItems = OmarchyMenu.parse(JSON.stringify(menu)).items
+        h.source.rebuild()
+      }
+      function offered() {
+        const rows = RootSearch.menuCandidates(h.source.tree, h.source.guards, {}, { OmarchyMenu })
+        assert.equal(rows.find(c => c.menuId === "plain").alt.id, "omarchy:other")
+        return !!rows.find(c => c.menuId === "base")?.alt
+      }
+      rebuild("old-check")
+      assert.equal(offered(), false, "first load")
+      h.exit(0, 0, passed)
+      assert.equal(offered(), true)
+      h.source.refresh()
+      rebuild("new-check")
+      assert.equal(offered(), false, "the previous tree's grant")
+      h.exit(0, 0, passed)
+      assert.equal(offered(), false, "late success for the old tree")
+      h.exit(1)
+      assert.equal(offered(), false, "failed refresh")
+      h.source.refresh()
+      h.exit(0, 0, "other:c:1\n")
+      assert.equal(offered(), false, "incomplete refresh")
+      h.source.refresh()
+      h.exit(0, 0, passed)
+      assert.equal(offered(), true, "successful retry")
+    })
+  }
+}
+
+test("a reload keeps equivalent guard results across failed refreshes and gates replaced rows until success", () => {
+  const h = harness()
+  const menu = {
+    base: { action: "base", alt: "stable" },
+    stable: { when: "visible", checked: "selected", disabled: "blocked", action: "stable" },
+    toggle: { when: "visible", checked: "before" },
+    hidden: { when: "hidden", action: "hidden" },
+    locked: { disabled: "locked", action: "locked" },
+    parent: { when: "visible" }, otherParent: { when: "visible" }, branch: { parent: "parent" },
+    moved: { parent: "branch", action: "moved" },
+    replaced: { parent: "parent", action: "before" },
+    provider: { provider: "fonts", when: "visible" },
+    revised: { when: "old", action: "revised" }
+  }
+  const rebuild = () => {
+    h.source.defaultItems = OmarchyMenu.parse(JSON.stringify(menu)).items
+    h.source.rebuild()
+  }
+  const rows = () => Object.fromEntries(RootSearch.menuCandidates(h.source.tree, h.source.guards, {}, { OmarchyMenu }).map(row => [row.menuId, row]))
+  const complete = "stable:w:1\nstable:c:1\nstable:d:0\ntoggle:w:1\ntoggle:c:1\nhidden:w:0\nlocked:d:1\nparent:w:1\notherParent:w:1\nprovider:w:1\nrevised:w:1"
+  rebuild()
+  h.exit(0, 0, complete)
+  menu.stable.label = "Translated"
+  menu.toggle.checked = "after"
+  menu.provider.provider = "kernels"
+  menu.replaced.action = "after"
+  menu.branch.parent = "otherParent"
+  menu.revised.when = "new"
+  rebuild()
+  function pending() {
+    const current = rows()
+    assert.equal(current.base.alt?.title, "Translated")
+    assert.equal(current.base.alt.checked, true)
+    assert.equal(current.toggle?.checked, false, "keep visibility but clear the changed checkmark")
+    assert.equal(current.stable.checked, true)
+    assert.equal(current.stable.disabled, false)
+    assert.equal(current.locked?.disabled, true)
+    assert.equal(current.hidden, undefined)
+    assert.ok(current.parent)
+    for (const id of ["moved", "replaced", "provider", "revised"]) assert.equal(current[id], undefined, id)
+  }
+  pending()
+  h.exit(1)
+  pending()
+  rebuild()
+  h.exit(0, 0, "stable:c:0")
+  pending()
+  h.source.refresh()
+  h.exit(0, 0, complete)
+  const recovered = rows()
+  for (const id of ["moved", "replaced", "provider", "revised"]) assert.ok(recovered[id], id)
+  assert.equal(recovered.replaced.action, "after")
+  assert.equal(recovered.toggle.checked, true)
+})
+
 test("a response for an old tree is discarded and the current tree is refreshed", () => {
   const h = harness()
   const previous = h.source.guards
@@ -335,7 +433,7 @@ const providerTree = (menu, extension = {}) => OmarchyMenu.buildTree(OmarchyMenu
 function providerHarness() {
   const source = {
     commandTimeout: "10s", revision: 3, providerQueue: [], pendingProviderItems: {},
-    tree: providerTree(providerMenu),
+    tree: providerTree(providerMenu), guards: OmarchyMenu.parseGuardOutput(""),
     providerItems: { "style.font": [{ id: "style.font.old", label: "Old Font" }], "update.kernel": [{ id: "update.kernel.old", label: "old" }] }
   }
   const providerProc = { running: false, menuId: "", collected: "", command: [], starts: [] }
@@ -579,6 +677,7 @@ function catalogHarness(start) {
   const messages = []
   const source = {
     catalogPath: start, catalogFrom: "", catalog: {}, revision: 0,
+    tree: OmarchyMenu.buildTree([], []), guards: OmarchyMenu.parseGuardOutput(""),
     defaultItems: OmarchyMenu.parse(JSON.stringify({ apps: { label: "Apps" } })).items, userItems: [],
     message: (level, text) => messages.push([level, text])
   }

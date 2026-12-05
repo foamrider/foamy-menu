@@ -1,4 +1,5 @@
 import QtQuick
+import QtTest
 import Quickshell
 import Quickshell.Io
 import qs.Commons
@@ -246,6 +247,45 @@ ShellRoot {
     else
       grab()
   }
+  // Real key and mouse events through the launcher's window (the Alt stages).
+  Item {
+    parent: test.view ? test.view.cardItem : null
+    TestEvent {
+      id: ev
+    }
+  }
+  // The text a visible result row shows, by its row id (null when the row
+  // is not drawn).
+  function rowItem(id) {
+    return test.findItem(function (node) {
+      return node.showsAlt !== undefined && node.itemId === id
+    })
+  }
+  function rowTitle(id) {
+    var row = test.rowItem(id)
+    return row ? row.shownTitle : null
+  }
+  // Whether a visible Text under the card says this.
+  function shows(text) {
+    return test.findItem(function (node) {
+      return node.textFormat !== undefined && node.text === text
+    }) !== null
+  }
+  // Opens the launcher on an Omarchy submenu with a row selected; the keys
+  // reach it once prepare() gives keyCatcher focus, a tick later.
+  function openMenuRow(menuId, rowId) {
+    view.request({
+      id: "omarchy:" + menuId,
+      action: "open"
+    })
+    test.select(rowId)
+  }
+  // The Alt stages' fake actions append a word to the launch file.
+  function launchedEndsWith(word) {
+    launched.reload()
+    return launched.text().endsWith(word + "\n")
+  }
+  readonly property string altLog: '"$FOAMY_LAUNCH_FILE"'
   Foamy.Menu {
     id: menu
     manifest: ({
@@ -441,6 +481,9 @@ ShellRoot {
         menu.open('{"menu":"root"}')
         break
       case 1:
+        // The host can reveal on its fallback timer when compositor focus is unavailable.
+        if (test.waitFor(view.visible && view.contentRevealed && view.contentItem.opacity === 1))
+          break
         test.check(menu.opened && launcher.opened && !menu.stockMenu.opened, "root opens adopted launcher only")
         test.check(view.brandIcon === Quickshell.env("FOAMY_TEST_ICON"), "the header shows the icon set in shell.json")
         test.check(view.cardWidth <= view.width, "card fits viewport")
@@ -879,7 +922,7 @@ ShellRoot {
         test.check(box.scroll === 0, "Home scrolls back to the start")
         key(Qt.Key_End)
         test.check(box.scroll > 0, "End scrolls to the end again")
-        view.setQuery("games")
+        view.setQuery(test.said("games", "spill"))
         break
       case 30:
         if (test.waitFor(!view.searchPending))
@@ -892,8 +935,7 @@ ShellRoot {
           test.stage = 35
           break
         }
-        if (test.waitFor(view.selectedRow && view.selectedRow.itemId === "scope:steam"))
-          break
+        test.select("scope:steam")
         test.check(view.selectedRow.title === test.said("Games", "Spill"), "Games is a root row")
         test.check(view.selectedRow.typeLabel === test.said("Menu", "Meny") && view.actionsForSelected()[0].title === "Run", "Games reads and runs like Apps")
         test.check(!backend.callSync("rootSearch.search", {
@@ -1463,6 +1505,199 @@ ShellRoot {
         })
         break
       case 68:
+        // Omarchy 4.6 `alt:` stand-ins, with fake actions only. The real
+        // Reboot's stand-in gets a passing guard, so Reboot to BIOS is
+        // offered on any machine; it is only ever asked about, never run
+        // (launcher.py fails the run if omarchy-system is reached).
+        var append = function (word) {
+          return "printf '%s\\n' " + word + " >> " + test.altLog
+        }
+        var extension = {
+          "setup.shortcut": {
+            label: "New shortcut",
+            target: "update"
+          },
+          "alttest": {
+            label: "Alt Test"
+          },
+          "alttest.base": {
+            icon: "b",
+            label: "Alt Base",
+            alt: "alttest.variant",
+            action: append("base")
+          },
+          "alttest.variant": {
+            icon: "v",
+            label: "Alt Variant",
+            checked: "true",
+            action: append("variant")
+          },
+          "alttest.guarded": {
+            label: "Guarded Base",
+            alt: "alttest.hidden",
+            action: append("guarded")
+          },
+          "alttest.hidden": {
+            label: "Hidden Variant",
+            when: "false",
+            action: append("hidden")
+          },
+          "alttest.blocked": {
+            label: "Blocked Base",
+            alt: "alttest.disabled",
+            action: append("blocked")
+          },
+          "alttest.disabled": {
+            label: "Disabled Variant",
+            disabled: "true",
+            action: append("disabled")
+          }
+        }
+        if (Quickshell.env("FOAMY_HOST") === "4.6")
+          extension["system.firmware"] = {
+            when: "true"
+          }
+        menuExtension.setText(JSON.stringify(extension))
+        break
+      case 69:
+        // Only the 4.6 stock menu attaches firmware to Reboot.
+        var stockFirmware = Quickshell.env("FOAMY_HOST") !== "4.5"
+        var byId = backend.candidatesById
+        if (test.waitFor(!!byId["omarchy:alttest.base"] && !!byId["omarchy:alttest.base"].alt && !!byId["omarchy:system.reboot"] && (!!byId["omarchy:system.reboot"].alt === stockFirmware) && !byId["omarchy:alttest.hidden"] && !!byId["omarchy:alttest.guarded"] && !byId["omarchy:alttest.guarded"].alt && !!byId["omarchy:alttest.blocked"] && !byId["omarchy:alttest.blocked"].alt))
+          break
+        view.popToRoot()
+        view.toast = null
+        test.openMenuRow("alttest", "omarchy:alttest.base")
+        test.check(test.rowTitle("omarchy:alttest.base") === "Alt Base" && test.rowItem("omarchy:alttest.variant") === null && test.rowItem("omarchy:alttest.disabled") === null && test.rowTitle("omarchy:alttest.blocked") === "Blocked Base", "a submenu lists each row once, without its Alt stand-in")
+        ev.keyPress(Qt.Key_Alt, Qt.AltModifier, -1)
+        test.check(test.shows("✓"), "Alt shows the checked stand-in")
+        test.check(view.altHeld && test.rowTitle("omarchy:alttest.base") === "Alt Variant" && test.shows("Alt Variant") && !test.shows("Alt Base") && test.rowItem("omarchy:alttest.base").shownGlyph === "v", "holding Alt shows the stand-in's label and icon in place of the row")
+        test.check(test.rowTitle("omarchy:alttest.guarded") === "Guarded Base" && test.rowTitle("omarchy:alttest.blocked") === "Blocked Base", "a stand-in whose when: fails, or which is disabled, leaves its row as it is")
+        test.capture("alt-held", function () {
+          ev.keyRelease(Qt.Key_Alt, Qt.NoModifier, -1)
+          test.check(!view.altHeld && test.rowTitle("omarchy:alttest.base") === "Alt Base" && test.shows("Alt Base"), "releasing Alt shows the row again")
+          ev.keyPress(Qt.Key_Alt, Qt.AltModifier, -1)
+          ev.keyRelease(Qt.Key_F13, Qt.NoModifier, -1)
+          test.check(!view.altHeld && !test.shows("✓"), "a remapped release without Alt restores the unchecked base")
+          ev.keyPress(Qt.Key_Alt, Qt.AltModifier, -1)
+          view.cardItem.forceActiveFocus()
+          test.check(!view.altHeld && test.rowTitle("omarchy:alttest.base") === "Alt Base", "losing keyboard focus drops a held Alt, whose release would not arrive")
+          menu.close()
+          test.check(!view.altHeld, "hiding the launcher drops a held Alt")
+          menu.open('{"menu":"root"}')
+        })
+        break
+      case 70:
+        test.openMenuRow("alttest", "omarchy:alttest.base")
+        test.check(test.rowTitle("omarchy:alttest.base") === "Alt Base", "the reopened launcher shows the row, not its stand-in")
+        // A search finds the stand-in on its own row.
+        view.setQuery("Alt Variant")
+        break
+      case 71:
+        if (test.waitFor(!view.searchPending))
+          break
+        test.check(test.rowTitle("omarchy:alttest.variant") === "Alt Variant", "a search lists the Alt stand-in on its own row")
+        view.setQuery("")
+        break
+      case 72:
+        if (test.waitFor(!view.searchPending))
+          break
+        test.select("omarchy:alttest.base")
+        ev.keyPress(Qt.Key_Alt, Qt.AltModifier, -1)
+        ev.keyClick(Qt.Key_Return, Qt.AltModifier, -1)
+        ev.keyRelease(Qt.Key_Alt, Qt.NoModifier, -1)
+        test.check(!launcher.opened, "Alt+Enter runs the row and closes the launcher")
+        break
+      case 73:
+        if (test.waitFor(test.launchedEndsWith("variant")))
+          break
+        test.check(true, "Alt+Enter ran the stand-in's action, not the row's")
+        menu.open('{"menu":"root"}')
+        break
+      case 74:
+        test.openMenuRow("alttest", "omarchy:alttest.guarded")
+        ev.keyPress(Qt.Key_Alt, Qt.AltModifier, -1)
+        ev.keyClick(Qt.Key_Return, Qt.AltModifier, -1)
+        ev.keyRelease(Qt.Key_Alt, Qt.NoModifier, -1)
+        break
+      case 75:
+        if (test.waitFor(test.launchedEndsWith("guarded")))
+          break
+        test.check(true, "Alt+Enter on a row whose stand-in is hidden runs the row")
+        menu.open('{"menu":"root"}')
+        break
+      case 76:
+        test.openMenuRow("alttest", "omarchy:alttest.base")
+        var altRow = test.rowItem("omarchy:alttest.base")
+        ev.mouseClick(altRow, altRow.width / 2, altRow.height / 2, Qt.LeftButton, Qt.AltModifier, -1)
+        test.check(!launcher.opened, "an Alt-click runs the row and closes the launcher")
+        break
+      case 77:
+        if (test.waitFor(test.launchedEndsWith("variant")))
+          break
+        test.check(true, "an Alt-click runs the stand-in's action")
+        menu.open('{"menu":"root"}')
+        break
+      case 78:
+        test.openMenuRow("alttest", "omarchy:alttest.base")
+        var plainRow = test.rowItem("omarchy:alttest.base")
+        ev.mouseClick(plainRow, plainRow.width / 2, plainRow.height / 2, Qt.LeftButton, Qt.NoModifier, -1)
+        break
+      case 79:
+        if (test.waitFor(test.launchedEndsWith("base")))
+          break
+        test.check(true, "a plain click runs the row's own action")
+        menu.open('{"menu":"root"}')
+        break
+      case 80:
+        // Omarchy's Reboot: Alt asks about the firmware restart it runs.
+        if (Quickshell.env("FOAMY_HOST") === "4.5") {
+          test.openMenuRow("system", "omarchy:system.reboot")
+          ev.keyClick(Qt.Key_Return, Qt.AltModifier, -1)
+          test.check(!!view.alert && view.alert.payload.id === "omarchy:system.reboot", "4.5 Reboot has no alternate action")
+          ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+          break
+        }
+        test.openMenuRow("system", "omarchy:system.reboot")
+        key(Qt.Key_K, Qt.ControlModifier)
+        test.check(view.actionPanelOpen, "Actions opens for Reboot")
+        ev.keyClick(Qt.Key_Return, Qt.AltModifier, -1)
+        test.check(!!view.alert && view.alert.payload.id === "omarchy:system.reboot", "Run in Actions confirms the displayed base command even with Alt held")
+        ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+        test.openMenuRow("system", "omarchy:system.reboot")
+        var shortcut = 1
+        while (shortcut <= 9 && view.nthItem(shortcut) !== view.selectedIndex)
+          shortcut++
+        test.check(shortcut <= 9, "Reboot has a numbered list shortcut")
+        ev.keyClick(Qt.Key_0 + shortcut, Qt.AltModifier | Qt.ControlModifier, -1)
+        test.check(!!view.alert && view.alert.payload.id === "omarchy:system.firmware", "Alt+Ctrl+number confirms the displayed firmware restart")
+        ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+        var firmware = backend.candidatesById["omarchy:system.firmware"].title
+        var reboot = backend.candidatesById["omarchy:system.reboot"].title
+        test.openMenuRow("system", "omarchy:system.reboot")
+        test.check(test.rowItem("omarchy:system.firmware") === null, "System lists Reboot without its stand-in")
+        ev.keyPress(Qt.Key_Alt, Qt.AltModifier, -1)
+        test.check(test.rowTitle("omarchy:system.reboot") === firmware, "holding Alt shows " + firmware + " in place of " + reboot)
+        ev.keyClick(Qt.Key_Return, Qt.AltModifier, -1)
+        var firmwareTitle = test.said("Restart to Firmware Setup", "Start på nytt til fastvareoppsett")
+        test.check(!!view.alert && view.alert.payload.id === "omarchy:system.firmware" && view.alert.spec.title === firmwareTitle && test.shows(firmwareTitle), "Alt+Enter on Reboot asks about the firmware restart")
+        ev.keyRelease(Qt.Key_Alt, Qt.NoModifier, -1)
+        test.check(!!view.alert && view.alert.payload.id === "omarchy:system.firmware", "releasing Alt keeps the question the dialog asks")
+        test.capture("alt-firmware-confirm", function () {
+          ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+          test.check(!view.alert && launcher.opened, "Esc cancels the firmware restart")
+          var rebootRow = test.rowItem("omarchy:system.reboot")
+          ev.mouseClick(rebootRow, rebootRow.width / 2, rebootRow.height / 2, Qt.LeftButton, Qt.AltModifier, -1)
+          test.check(!!view.alert && view.alert.payload.id === "omarchy:system.firmware" && view.alert.spec.title === firmwareTitle, "an Alt-click on Reboot asks about the firmware restart")
+          ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+          test.select("omarchy:system.reboot")
+          ev.keyClick(Qt.Key_Return, Qt.NoModifier, -1)
+          test.check(!!view.alert && view.alert.payload.id === "omarchy:system.reboot" && view.alert.spec.title === test.said("Restart", "Start på nytt"), "Enter without Alt asks about the plain restart")
+          ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+          test.check(!view.alert && launcher.opened, "Esc cancels the restart")
+        })
+        break
+      case 81:
         menu.close()
         test.check(!menu.opened, "close dismisses either view")
         var rejected = false

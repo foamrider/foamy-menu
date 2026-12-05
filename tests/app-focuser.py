@@ -21,9 +21,6 @@ import sys
 
 PLUGIN = Path(__file__).resolve().parents[1]
 KIT = Path(os.environ.get("FOAMY_KIT", Path.home() / "GitHub/Personal/foamy-kit"))
-if not os.environ.get("FOAMY_HOST_45"):
-    _root = os.environ.get("OMARCHY_TEST_ROOT")
-    os.environ["FOAMY_HOST_45"] = str(Path(_root) / "shell") if _root else "/usr/share/omarchy/shell"
 
 # Every call is logged. `clients -j` answers slowly, so the later opens
 # arrive while the first lookup runs; lookups run one at a time, so the
@@ -114,7 +111,9 @@ def main():
         print(f"FAIL app focuser: the launcher's layer namespace is {found.group(1)!r}, not the documented foamy-menu")
         return 1
 
-    run = harness.Run("4.5", SHELL, plugin=PLUGIN, prefix="foamy-menu-focuser-", fakebin={"hyprctl": HYPRCTL})
+    run = harness.Run(
+        harness.test_host(), SHELL, plugin=PLUGIN, prefix="foamy-menu-focuser-", fakebin={"hyprctl": HYPRCTL}
+    )
     log = run.base / "hyprctl.log"
     log.write_text("")
     pids = run.base / "hyprctl.pids"

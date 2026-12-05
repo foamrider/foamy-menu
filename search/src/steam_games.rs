@@ -18,12 +18,26 @@
 //!   `steamapps/appmanifest_<appid>.acf` is one installed app: `AppState`
 //!   gives `appid`, `name` and `StateFlags` (`0`/`1`, invalid or uninstalled,
 //!   are skipped). An app listed in two libraries is shown once.
-//! - What the app is: `appcache/appinfo.vdf` (binary KeyValues, versions
-//!   27–29; 29 keys entries by a string table). Only the installed apps'
-//!   entries are parsed; the rest are skipped by their size. `common/type`
-//!   keeps games, applications, demos, betas and mods, dropping tools
-//!   (Proton, the Steam Linux Runtime) and redistributables. An app without
-//!   an entry is kept unless its name is one of those tools.
+//! - What the app is: Steam's app info (binary KeyValues), in one of two
+//!   places. Current clients write the folder `appcache/appinfo/` with the
+//!   shards `appinfo_00.vdf` … `appinfo_ff.vdf` (magic `0x0756442A`: a
+//!   44-byte header, an index of 80-byte entries with each app's id, offset
+//!   and size, the shard's own string table, then the apps' data, each a
+//!   SHA-1 and KeyValues keyed by that table). Older clients write the one
+//!   file `appcache/appinfo.vdf` (versions 27–29; 29 keys entries by a
+//!   string table). The shards are read first; the file is read only for
+//!   installed apps no shard has. Only the installed apps' entries are
+//!   parsed; the rest are skipped by their size. A shard is left out when
+//!   it cannot be read or fails a check: another magic, lengths that do not
+//!   add up to the file's, a string table that does not hold exactly the
+//!   declared number of NUL-terminated strings. An entry is left out when it
+//!   lies outside its shard's data or does not parse. The other shards and
+//!   entries are still used. The helper has no channel for warnings, so this
+//!   is silent: an app without an entry is treated as described below.
+//!   `common/type` keeps games, applications, demos, betas and mods,
+//!   dropping tools (Proton, the Steam Linux Runtime) and redistributables.
+//!   An app without an entry is kept unless its name is one of those tools,
+//!   and has no client icon.
 //! - Art, under `appcache/librarycache/<appid>/` (files at the top or one
 //!   level down, in content-hash folders), or the older flat
 //!   `librarycache/<appid>_<name>`:
@@ -46,12 +60,42 @@
 //! folder, [`MAX_GAMES`] apps, [`MAX_APPINFO_ENTRY`] bytes per appinfo entry,
 //! [`MAX_STRING_TABLE`] bytes and [`MAX_STRINGS`] strings in its string table,
 //! and nesting [`MAX_DEPTH`] in either KeyValues form.
+//!
+//! App info shards: the folder is opened once and must itself not be a
+//! symlink (a symlink earlier in the path, such as a linked `appcache`, is
+//! followed, as for the other Steam files). Only the [`MAX_SHARDS`] names
+//! `appinfo_00.vdf` … `appinfo_ff.vdf` are opened, relative to that
+//! descriptor and not through a symlink (regular files only), so a folder
+//! swapped during the scan is not followed. Of each shard only what is
+//! needed is read, by position: the header, the index, and, when the index
+//! names an installed app that is still missing, the string table and that
+//! app's entry. A shard whose header gives more than [`MAX_SHARD_BYTES`], or
+//! not the file's length, is left out. At most [`MAX_SHARDS_BYTES`] are
+//! read from all shards: every byte a read delivers counts, also from a
+//! shard that then fails, and a read that would pass the total is not made
+//! (the apps it would have given have no entry). Parsing is bounded by what
+//! was read: an index entry counts when it lies inside the data region, is
+//! longer than its SHA-1 and within [`MAX_APPINFO_ENTRY`]; an entry whose
+//! `appinfo/appid` names another app than its index entry is refused, and a
+//! later entry for the app is then tried; an app whose entry does not parse
+//! is not tried again in that shard; and the entries read may together be
+//! no longer than the data region (entries that overlap or repeat end the
+//! shard there). A shard's
+//! KeyValues are walked in place and its string table becomes one byte per
+//! string. Of an entry only `common/type`, `clienticon` and `icon` are kept,
+//! as UTF-8 or UTF-16 text, and each is checked where it lies before it is
+//! copied: an icon only when it is a hash (40 hexadecimal characters), a
+//! type only up to [`MAX_TYPE_CHARS`] (a longer one is a type that is not
+//! kept). The older appinfo.vdf is still parsed into a tree with a copy of
+//! every key and value, within [`MAX_APPINFO_ENTRY`] per entry.
 
 use foamy_helper::fs::read_file_limited;
+use rustix::fs::{self as rfs, FileType, Mode, OFlags};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::SystemTime;
@@ -59,6 +103,8 @@ use std::time::SystemTime;
 #[cfg(test)]
 thread_local! {
     static READS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The size of each shard entry whose KeyValues were walked.
+    static WALKED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
@@ -85,8 +131,19 @@ pub(crate) const MAX_GAMES: usize = 5_000;
 pub(crate) const MAX_APPINFO_ENTRY: u32 = 16 * 1024 * 1024;
 /// Bytes of the appinfo.vdf v29 string table.
 pub(crate) const MAX_STRING_TABLE: u64 = 64 * 1024 * 1024;
-/// Strings in the appinfo.vdf v29 string table.
+/// Strings in a string table (appinfo.vdf v29, or one shard's).
 pub(crate) const MAX_STRINGS: u32 = 4_000_000;
+/// App info shards read: `appinfo_00.vdf` … `appinfo_ff.vdf`.
+pub(crate) const MAX_SHARDS: usize = 256;
+/// Bytes of one app info shard, by its header; a larger one is left out.
+/// Steam's are a few KiB to a few hundred KiB.
+pub(crate) const MAX_SHARD_BYTES: u64 = 32 * 1024 * 1024;
+/// Bytes read from app info shards in all (about 3 MiB in a real folder);
+/// no shard is read after them.
+pub(crate) const MAX_SHARDS_BYTES: u64 = 64 * 1024 * 1024;
+/// Characters (bytes, or UTF-16 units) of a `common/type` copied from a
+/// shard. The kept types have at most 11.
+pub(crate) const MAX_TYPE_CHARS: usize = 32;
 /// Nesting of KeyValues objects.
 pub(crate) const MAX_DEPTH: usize = 32;
 /// Characters of a game name (the scope's limit for a title).
@@ -220,7 +277,7 @@ pub(crate) fn list(root: &Path) -> io::Result<Vec<Game>> {
         }
     }
     let wanted: HashSet<u32> = installed.iter().map(|(appid, _)| *appid).collect();
-    let infos = read_appinfo(&root.join("appcache/appinfo.vdf"), &wanted).unwrap_or_default();
+    let infos = app_infos(root, &wanted);
     let cache = root.join("appcache/librarycache");
     let mut games: Vec<Game> = installed
         .into_iter()
@@ -564,6 +621,477 @@ fn parse_tokens(tokens: &[Token], pos: &mut usize, depth: usize) -> Option<Vec<(
     }
 }
 
+// ------------------------------------------------------------ app info
+
+/// The `common` section of each wanted app: from the shards of current
+/// clients, then, for apps no shard has, from the older appinfo.vdf.
+pub(crate) fn app_infos(root: &Path, wanted: &HashSet<u32>) -> HashMap<u32, AppInfo> {
+    let mut infos = read_appinfo_shards(&root.join("appcache/appinfo"), wanted);
+    let missing: HashSet<u32> = wanted
+        .iter()
+        .copied()
+        .filter(|appid| !infos.contains_key(appid))
+        .collect();
+    if !missing.is_empty() {
+        // An unreadable file gives nothing: games are then told from tools
+        // by name and show the icon from the art cache.
+        infos
+            .extend(read_appinfo(&root.join("appcache/appinfo.vdf"), &missing).unwrap_or_default());
+    }
+    infos
+}
+
+const APPINFO_SHARD: u32 = 0x0756_442a;
+/// Bytes of a shard's header, of one index entry, and of the SHA-1 before
+/// an app's KeyValues.
+const SHARD_HEADER: usize = 44;
+const SHARD_INDEX_ENTRY: usize = 80;
+const SHARD_ENTRY_HEADER: usize = 20;
+
+/// The wanted apps in the shards of `appcache/appinfo/`. A shard that is
+/// missing, a symlink, over a limit or malformed gives nothing; the others
+/// are still read.
+pub(crate) fn read_appinfo_shards(dir: &Path, wanted: &HashSet<u32>) -> HashMap<u32, AppInfo> {
+    let mut out = HashMap::new();
+    // Opened once, and not when the folder itself is a symlink; the shards
+    // are then opened relative to this descriptor, whatever the path names
+    // later.
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(dir) = rfs::open(dir, flags, Mode::empty()) else {
+        return out;
+    };
+    let mut budget = MAX_SHARDS_BYTES;
+    // Which shard holds an app is Steam's to decide, so each is looked at,
+    // by its fixed name: no other file in the folder is opened.
+    for shard in 0..MAX_SHARDS {
+        if out.len() >= wanted.len() || budget == 0 {
+            break;
+        }
+        if let Ok(file) = open_shard(&dir, &format!("appinfo_{shard:02x}.vdf")) {
+            read_shard(&file, wanted, &mut out, &mut budget);
+        }
+    }
+    out
+}
+
+/// One shard: a regular file in `dir`, not a symlink, opened without
+/// blocking on a FIFO or device.
+fn open_shard(dir: &OwnedFd, name: &str) -> io::Result<File> {
+    #[cfg(test)]
+    READS.with(|reads| reads.borrow_mut().push(PathBuf::from(name)));
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+    let file = rfs::openat(dir, name, flags, Mode::empty())?;
+    if FileType::from_raw_mode(rfs::fstat(&file)?.st_mode) != FileType::RegularFile {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(File::from(file))
+}
+
+/// A shard as the reader uses it: its length, and reads at a position.
+trait ShardFile {
+    fn len(&self) -> io::Result<u64>;
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
+}
+
+impl ShardFile for File {
+    fn len(&self) -> io::Result<u64> {
+        Ok(self.metadata()?.len())
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        FileExt::read_at(self, buf, offset)
+    }
+}
+
+/// The `len` bytes at `offset`; `None` when the file ends or fails before
+/// them. Every byte delivered is taken from `budget`, also when the read
+/// then fails, and a read longer than what `budget` has left is not made.
+fn read_exact_at<F: ShardFile>(
+    file: &F,
+    offset: u64,
+    len: usize,
+    budget: &mut u64,
+) -> Option<Vec<u8>> {
+    if len as u64 > *budget {
+        return None;
+    }
+    let mut part = vec![0; len];
+    let mut filled = 0;
+    while filled < len {
+        let read = match file.read_at(&mut part[filled..], offset + filled as u64) {
+            Ok(0) => return None,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        *budget -= read as u64;
+        filled += read;
+    }
+    Some(part)
+}
+
+/// The lengths in a shard's header.
+struct ShardHeader {
+    index_bytes: usize,
+    string_count: usize,
+    string_bytes: usize,
+    data_bytes: usize,
+}
+
+impl ShardHeader {
+    /// The whole shard's length.
+    fn total(&self) -> u64 {
+        (SHARD_HEADER + self.index_bytes + self.string_bytes + self.data_bytes) as u64
+    }
+}
+
+/// A shard's header; `None` for another magic, an index that is not whole
+/// entries, more than [`MAX_STRINGS`] strings or more than
+/// [`MAX_SHARD_BYTES`] in all.
+fn shard_header(data: &[u8]) -> Option<ShardHeader> {
+    if u32_at(data, 0)? != APPINFO_SHARD {
+        return None;
+    }
+    // universe at 4, shard index at 8, shard count at 12; a checksum at 36.
+    let entries = u32_at(data, 16)?;
+    let index_bytes = u32_at(data, 20)?;
+    let string_count = u32_at(data, 24)?;
+    let string_bytes = u32_at(data, 28)?;
+    let data_bytes = u32_at(data, 32)?;
+    let total = SHARD_HEADER as u64
+        + u64::from(index_bytes)
+        + u64::from(string_bytes)
+        + u64::from(data_bytes);
+    if u64::from(entries) * SHARD_INDEX_ENTRY as u64 != u64::from(index_bytes)
+        || string_count > MAX_STRINGS
+        || total > MAX_SHARD_BYTES
+    {
+        return None;
+    }
+    Some(ShardHeader {
+        index_bytes: index_bytes as usize,
+        string_count: string_count as usize,
+        string_bytes: string_bytes as usize,
+        data_bytes: data_bytes as usize,
+    })
+}
+
+/// Adds the wanted apps of one shard to `out`, reading only what they
+/// need: the header and the index, then, when the index names a wanted app
+/// that `out` lacks, the string table and that app's entry. Nothing is
+/// added when the header is refused, the file is not exactly as long as its
+/// header says, or the string table is not exactly the strings it
+/// declares. An entry that cannot be read in full (the file changed) or
+/// whose KeyValues do not parse is skipped. The entries parsed are together
+/// no longer than the data region: a real shard's entries do not overlap,
+/// so one that goes past that ends the shard.
+fn read_shard<F: ShardFile>(
+    file: &F,
+    wanted: &HashSet<u32>,
+    out: &mut HashMap<u32, AppInfo>,
+    budget: &mut u64,
+) -> Option<()> {
+    let header = shard_header(&read_exact_at(file, 0, SHARD_HEADER, budget)?)?;
+    // Before a length from the header is used to read: it is the file's.
+    if file.len().ok()? != header.total() {
+        return None;
+    }
+    let index = read_exact_at(file, SHARD_HEADER as u64, header.index_bytes, budget)?;
+    let entries = wanted_entries(&index, header.data_bytes, wanted, out);
+    if entries.is_empty() {
+        return Some(());
+    }
+    let strings_at = (SHARD_HEADER + header.index_bytes) as u64;
+    let table = read_exact_at(file, strings_at, header.string_bytes, budget)?;
+    let keys = shard_keys(&table, header.string_count)?;
+    let data_at = strings_at + header.string_bytes as u64;
+    let mut work = header.data_bytes;
+    let mut tried = HashSet::new();
+    for (appid, offset, size) in entries {
+        if out.contains_key(&appid) || tried.contains(&appid) {
+            continue;
+        }
+        work = work.checked_sub(size)?;
+        let Some(blob) = read_exact_at(file, data_at + offset as u64, size, budget) else {
+            continue;
+        };
+        #[cfg(test)]
+        WALKED.with(|walked| walked.borrow_mut().push(blob.len()));
+        match shard_app_info(&blob, &keys, appid) {
+            // Not this app's entry: a later one for the app may be.
+            Entry::OtherApp => {}
+            Entry::Unparsed => {
+                tried.insert(appid);
+            }
+            Entry::Info(info) => {
+                out.insert(appid, info);
+            }
+        }
+    }
+    Some(())
+}
+
+/// `(appid, offset, size)` of the index entries of the wanted apps that
+/// `out` lacks, those that lie inside the data region, are longer than
+/// their SHA-1 and within [`MAX_APPINFO_ENTRY`].
+fn wanted_entries(
+    index: &[u8],
+    data_bytes: usize,
+    wanted: &HashSet<u32>,
+    out: &HashMap<u32, AppInfo>,
+) -> Vec<(u32, usize, usize)> {
+    let (index, _) = index.as_chunks::<SHARD_INDEX_ENTRY>();
+    index
+        .iter()
+        .filter_map(|entry| {
+            let appid = u32_at(entry, 0)?;
+            let offset = u32_at(entry, 4)? as usize;
+            let size = u32_at(entry, 8)?;
+            // At least the SHA-1 and an end marker.
+            let inside = size as usize > SHARD_ENTRY_HEADER
+                && size <= MAX_APPINFO_ENTRY
+                && offset
+                    .checked_add(size as usize)
+                    .is_some_and(|end| end <= data_bytes);
+            (wanted.contains(&appid) && !out.contains_key(&appid) && inside).then_some((
+                appid,
+                offset,
+                size as usize,
+            ))
+        })
+        .collect()
+}
+
+/// What a string of a shard's string table is, as a key.
+#[derive(Clone, Copy, PartialEq)]
+enum ShardKey {
+    Other,
+    AppInfo,
+    AppId,
+    Common,
+    Type,
+    ClientIcon,
+    Icon,
+}
+
+/// A shard's string table as one [`ShardKey`] per string; `None` unless it
+/// is exactly `count` NUL-terminated strings.
+fn shard_keys(table: &[u8], count: usize) -> Option<Vec<ShardKey>> {
+    let strings = match table.split_last() {
+        None => return (count == 0).then(Vec::new),
+        Some((0, strings)) => strings,
+        Some(_) => return None,
+    };
+    let mut keys = Vec::new();
+    for name in strings.split(|&b| b == 0) {
+        // Only saves memory: the count check at the end gives the same.
+        if keys.len() == count {
+            return None;
+        }
+        let is = |key: &str| name.eq_ignore_ascii_case(key.as_bytes());
+        keys.push(if is("appinfo") {
+            ShardKey::AppInfo
+        } else if is("appid") {
+            ShardKey::AppId
+        } else if is("common") {
+            ShardKey::Common
+        } else if is("type") {
+            ShardKey::Type
+        } else if is("clienticon") {
+            ShardKey::ClientIcon
+        } else if is("icon") {
+            ShardKey::Icon
+        } else {
+            ShardKey::Other
+        });
+    }
+    (keys.len() == count).then_some(keys)
+}
+
+/// Where a walk of a shard entry's KeyValues is.
+#[derive(Clone, Copy, PartialEq)]
+enum Level {
+    Top,
+    AppInfo,
+    Common,
+    Other,
+}
+
+/// The `appinfo/common` fields met in a walk. As a lookup in a parsed tree
+/// would, only the first `appinfo`, its first `common` and the first of each
+/// field count: the outer `Some` says the field was met, the inner one that
+/// it was text that is kept.
+#[derive(Default)]
+struct Common {
+    appinfo: bool,
+    common: bool,
+    /// The first `appinfo/appid`, when it is a 32-bit integer.
+    appid: Option<Option<u32>>,
+    kind: Option<Option<String>>,
+    clienticon: Option<Option<String>>,
+    icon: Option<Option<String>>,
+}
+
+/// A text value where it lies in a shard entry: UTF-8 bytes, or UTF-16
+/// units (little-endian), both without their final 0.
+#[derive(Clone, Copy)]
+enum Text<'a> {
+    Utf8(&'a [u8]),
+    Wide(&'a [u8]),
+}
+
+/// An icon's file name, when the text is a hash (40 hexadecimal
+/// characters): checked where it lies, so nothing else is copied.
+fn hash_text(text: Text) -> Option<String> {
+    let hash: Vec<u8> = match text {
+        Text::Utf8(bytes) if bytes.len() == 40 && bytes.iter().all(u8::is_ascii_hexdigit) => {
+            bytes.to_vec()
+        }
+        Text::Wide(units) => {
+            let (units, _) = units.as_chunks::<2>();
+            let hex = |unit: &[u8; 2]| unit[1] == 0 && unit[0].is_ascii_hexdigit();
+            if units.len() != 40 || !units.iter().all(hex) {
+                return None;
+            }
+            units.iter().map(|unit| unit[0]).collect()
+        }
+        Text::Utf8(_) => return None,
+    };
+    String::from_utf8(hash).ok()
+}
+
+/// A `common/type`: its text up to [`MAX_TYPE_CHARS`]; a longer one is no
+/// kept type, and is the empty text.
+fn type_text(text: Text) -> String {
+    match text {
+        Text::Utf8(bytes) if bytes.len() <= MAX_TYPE_CHARS => {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+        Text::Wide(units) if units.len() <= 2 * MAX_TYPE_CHARS => {
+            let units: Vec<u16> = units
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&unit| u16::from_le_bytes(unit))
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        _ => String::new(),
+    }
+}
+
+/// What a shard entry is for the app its index entry names.
+enum Entry {
+    Info(AppInfo),
+    /// Its `appinfo/appid` names another app: the index pointed at an
+    /// entry that is not this app's.
+    OtherApp,
+    Unparsed,
+}
+
+/// Reads a shard entry (a SHA-1, then KeyValues) as the app `appid`. An
+/// entry without `appinfo/appid` is taken as the index names it.
+fn shard_app_info(blob: &[u8], keys: &[ShardKey], appid: u32) -> Entry {
+    let mut found = Common::default();
+    let mut pos = SHARD_ENTRY_HEADER;
+    if walk_shard_object(blob, &mut pos, keys, Level::Top, 0, &mut found).is_none() {
+        return Entry::Unparsed;
+    }
+    if found.appid.flatten().is_some_and(|inside| inside != appid) {
+        return Entry::OtherApp;
+    }
+    Entry::Info(AppInfo {
+        kind: found.kind.flatten(),
+        clienticon: found.clienticon.flatten(),
+        icon: found.icon.flatten(),
+    })
+}
+
+/// Walks binary KeyValues keyed by a shard's string table up to the end of
+/// the current object (0x08), keeping only the `common` fields in `found`:
+/// no other key or value is copied.
+fn walk_shard_object(
+    data: &[u8],
+    pos: &mut usize,
+    keys: &[ShardKey],
+    level: Level,
+    depth: usize,
+    found: &mut Common,
+) -> Option<()> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    loop {
+        let kind = *data.get(*pos)?;
+        *pos += 1;
+        if kind == 0x08 || kind == 0x0b {
+            return Some(());
+        }
+        let key = *keys.get(u32_at(data, *pos)? as usize)?;
+        *pos += 4;
+        // The section this key opens, when it is the first of its name.
+        let section = match (level, key) {
+            (Level::Top, ShardKey::AppInfo) if !std::mem::replace(&mut found.appinfo, true) => {
+                Level::AppInfo
+            }
+            (Level::AppInfo, ShardKey::Common) if !std::mem::replace(&mut found.common, true) => {
+                Level::Common
+            }
+            _ => Level::Other,
+        };
+        let mut text = None;
+        let mut integer = None;
+        match kind {
+            0x00 => walk_shard_object(data, pos, keys, section, depth + 1, found)?,
+            0x01 => {
+                let len = data.get(*pos..)?.iter().position(|&b| b == 0)?;
+                text = Some(Text::Utf8(&data[*pos..*pos + len]));
+                *pos += len + 1;
+            }
+            0x02 | 0x03 | 0x04 | 0x06 => {
+                let value = u32_at(data, *pos)?;
+                *pos += 4;
+                if kind == 0x02 {
+                    integer = Some(value);
+                }
+            }
+            0x07 | 0x0a => {
+                data.get(*pos..*pos + 8)?;
+                *pos += 8;
+            }
+            0x05 => {
+                // UTF-16 text up to a 0 unit.
+                let start = *pos;
+                while data.get(*pos..*pos + 2)? != [0, 0] {
+                    *pos += 2;
+                }
+                text = Some(Text::Wide(&data[start..*pos]));
+                *pos += 2;
+            }
+            _ => return None,
+        }
+        if level == Level::AppInfo && key == ShardKey::AppId && found.appid.is_none() {
+            found.appid = Some(integer);
+        }
+        if level != Level::Common {
+            continue;
+        }
+        // The first field of a name counts; one that is not text is absent.
+        match key {
+            ShardKey::Type if found.kind.is_none() => found.kind = Some(text.map(type_text)),
+            ShardKey::ClientIcon if found.clienticon.is_none() => {
+                found.clienticon = Some(text.and_then(hash_text));
+            }
+            ShardKey::Icon if found.icon.is_none() => found.icon = Some(text.and_then(hash_text)),
+            _ => {}
+        }
+    }
+}
+
 // --------------------------------------------------------- appinfo.vdf
 
 const APPINFO_V27: u32 = 0x0756_4427;
@@ -804,7 +1332,7 @@ mod tests {
 
     /// Binary KeyValues for `appinfo/common/{key: value}`, v29 (keys as
     /// string-table indices) or v28 (keys inline).
-    fn common_kv(fields: &[(&str, &str)], table: Option<&mut Vec<String>>) -> Vec<u8> {
+    fn common_kv(appid: u32, fields: &[(&str, &str)], table: Option<&mut Vec<String>>) -> Vec<u8> {
         let mut table = table;
         let mut out = Vec::new();
         let mut key = |out: &mut Vec<u8>, k: &str| match table.as_deref_mut() {
@@ -824,7 +1352,7 @@ mod tests {
         key(&mut out, "appinfo");
         out.push(0x02);
         key(&mut out, "appid");
-        out.extend_from_slice(&7u32.to_le_bytes());
+        out.extend_from_slice(&appid.to_le_bytes());
         out.push(0x00);
         key(&mut out, "common");
         for (k, v) in fields {
@@ -841,7 +1369,11 @@ mod tests {
         let mut table = Vec::new();
         let mut body = Vec::new();
         for (appid, fields) in apps {
-            let kv = common_kv(fields, (version == APPINFO_V29).then_some(&mut table));
+            let kv = common_kv(
+                *appid,
+                fields,
+                (version == APPINFO_V29).then_some(&mut table),
+            );
             let header = if version == APPINFO_V27 { 40 } else { 60 };
             body.extend_from_slice(&appid.to_le_bytes());
             body.extend_from_slice(&((header + kv.len()) as u32).to_le_bytes());
@@ -865,6 +1397,192 @@ mod tests {
             out.extend(body);
         }
         out
+    }
+
+    /// An app info shard from its parts: index entries `(appid, offset,
+    /// size)`, the string table and the data region.
+    fn raw_shard(index: &[(u32, u32, u32)], table: &[String], data: &[u8]) -> Vec<u8> {
+        let strings: Vec<u8> = table.iter().flat_map(|s| s.bytes().chain([0])).collect();
+        let mut out = Vec::new();
+        // magic, universe, shard index, shard count, then the five lengths.
+        for field in [
+            APPINFO_SHARD as usize,
+            1,
+            0,
+            MAX_SHARDS,
+            index.len(),
+            index.len() * SHARD_INDEX_ENTRY,
+            table.len(),
+            strings.len(),
+            data.len(),
+        ] {
+            out.extend_from_slice(&(field as u32).to_le_bytes());
+        }
+        out.extend([0xcc; 8]);
+        for (appid, offset, size) in index {
+            for field in [appid, offset, size] {
+                out.extend_from_slice(&field.to_le_bytes());
+            }
+            out.extend(std::iter::repeat_n(0xaa, SHARD_INDEX_ENTRY - 12));
+        }
+        out.extend(strings);
+        out.extend_from_slice(data);
+        out
+    }
+
+    /// An app info shard as current clients write it, the apps in index
+    /// order, each with its SHA-1 and data.
+    fn shard(apps: &[(u32, &[(&str, &str)])]) -> Vec<u8> {
+        let mut table = Vec::new();
+        let mut index = Vec::new();
+        let mut data = Vec::new();
+        for (appid, fields) in apps {
+            let kv = common_kv(*appid, fields, Some(&mut table));
+            index.push((
+                *appid,
+                data.len() as u32,
+                (SHARD_ENTRY_HEADER + kv.len()) as u32,
+            ));
+            data.extend(std::iter::repeat_n(0xbb, SHARD_ENTRY_HEADER));
+            data.extend(kv);
+        }
+        raw_shard(&index, &table, &data)
+    }
+
+    /// A value in a shard entry's KeyValues, by its type byte.
+    enum Val<'a> {
+        Obj(Vec<(&'a str, Val<'a>)>),
+        /// An object closed by 0x0b in place of 0x08.
+        ObjEndedBy0b(Vec<(&'a str, Val<'a>)>),
+        Text(&'a str),
+        TextBytes(Vec<u8>),
+        Wide(&'a str),
+        /// 0x02, 0x03, 0x04 or 0x06: four bytes.
+        Four(u8),
+        /// 0x07 or 0x0a: eight bytes.
+        Eight(u8),
+    }
+
+    /// The fields of one object and its end marker, keys as indexes in `table`.
+    fn kv_fields(fields: &[(&str, Val)], table: &mut Vec<String>, end: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (key, value) in fields {
+            let index = table.iter().position(|s| s == key).unwrap_or_else(|| {
+                table.push((*key).into());
+                table.len() - 1
+            }) as u32;
+            let (kind, bytes) = match value {
+                Val::Obj(inner) => (0x00, kv_fields(inner, table, 0x08)),
+                Val::ObjEndedBy0b(inner) => (0x00, kv_fields(inner, table, 0x0b)),
+                Val::Text(text) => (0x01, [text.as_bytes(), &[0]].concat()),
+                Val::TextBytes(bytes) => (0x01, [bytes.as_slice(), &[0]].concat()),
+                Val::Wide(text) => (
+                    0x05,
+                    text.encode_utf16()
+                        .chain([0])
+                        .flat_map(u16::to_le_bytes)
+                        .collect(),
+                ),
+                // Bytes that would end an object or a text if read as one.
+                Val::Four(kind) => (*kind, vec![0x08, 0x00, 0x08, 0x00]),
+                Val::Eight(kind) => (*kind, vec![0x08, 0x00, 0x08, 0x00, 0x08, 0x00, 0x08, 0x00]),
+            };
+            out.push(kind);
+            out.extend_from_slice(&index.to_le_bytes());
+            out.extend(bytes);
+        }
+        out.push(end);
+        out
+    }
+
+    /// A shard entry (SHA-1, then `appinfo/common/{fields}`) and its table.
+    fn entry(common: Vec<(&str, Val)>) -> (Vec<u8>, Vec<String>) {
+        entry_of(vec![(
+            "appinfo",
+            Val::Obj(vec![("common", Val::Obj(common))]),
+        )])
+    }
+
+    fn entry_of(top: Vec<(&str, Val)>) -> (Vec<u8>, Vec<String>) {
+        let mut table = Vec::new();
+        let mut blob = vec![0xbb; SHARD_ENTRY_HEADER];
+        blob.extend(kv_fields(&top, &mut table, 0x08));
+        (blob, table)
+    }
+
+    /// What the shard reader makes of one entry, as app 7's.
+    fn entry_info((blob, table): (Vec<u8>, Vec<String>)) -> Option<AppInfo> {
+        let strings: Vec<u8> = table.iter().flat_map(|s| s.bytes().chain([0])).collect();
+        match shard_app_info(&blob, &shard_keys(&strings, table.len()).unwrap(), 7) {
+            Entry::Info(info) => Some(info),
+            Entry::OtherApp | Entry::Unparsed => None,
+        }
+    }
+
+    /// A shard with one app.
+    fn shard_of(appid: u32, (blob, table): (Vec<u8>, Vec<String>)) -> Vec<u8> {
+        raw_shard(&[(appid, 0, blob.len() as u32)], &table, &blob)
+    }
+
+    /// A shard in memory that counts the bytes its reads deliver. `len` is
+    /// the length it reports, reads fail from `fails_at` on, and one read
+    /// gives at most `most` bytes.
+    struct Bytes {
+        data: Vec<u8>,
+        len: u64,
+        fails_at: usize,
+        most: usize,
+        delivered: std::cell::Cell<u64>,
+    }
+
+    impl Bytes {
+        fn new(data: &[u8]) -> Bytes {
+            Bytes {
+                data: data.to_vec(),
+                len: data.len() as u64,
+                fails_at: usize::MAX,
+                most: usize::MAX,
+                delivered: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl ShardFile for Bytes {
+        fn len(&self) -> io::Result<u64> {
+            Ok(self.len)
+        }
+
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+            let start = (offset as usize).min(self.data.len());
+            if start >= self.fails_at {
+                return Err(io::Error::other("the read failed"));
+            }
+            let end = (start + buf.len().min(self.most))
+                .min(self.data.len())
+                .min(self.fails_at);
+            buf[..end - start].copy_from_slice(&self.data[start..end]);
+            self.delivered
+                .set(self.delivered.get() + (end - start) as u64);
+            Ok(end - start)
+        }
+    }
+
+    fn patch(data: &mut [u8], at: usize, value: u32) {
+        data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// Where a shard's data region starts.
+    fn shard_data_at(data: &[u8]) -> usize {
+        SHARD_HEADER + u32_at(data, 20).unwrap() as usize + u32_at(data, 28).unwrap() as usize
+    }
+
+    /// The client icon app info gives each of the apps 7, 8 and 9.
+    fn client_icons(root: &Root) -> Vec<(u32, Option<String>)> {
+        let infos = app_infos(&root.0, &HashSet::from([7, 8, 9]));
+        [7, 8, 9]
+            .into_iter()
+            .map(|appid| (appid, infos.get(&appid).and_then(|i| i.clienticon.clone())))
+            .collect()
     }
 
     const HASH_A: &str = "2dfa1f3e740ae5300bf59e9a14066391dab4727a";
@@ -1224,6 +1942,827 @@ mod tests {
         let infos = read_appinfo(&path, &HashSet::from([7, 9])).unwrap();
         assert!(!infos.contains_key(&7));
         assert_eq!(infos.get(&9).unwrap().kind.as_deref(), Some("Game"));
+    }
+
+    #[test]
+    fn games_get_their_client_icon_from_the_app_info_shards() {
+        // A current client: no appinfo.vdf, the apps spread over shards.
+        let root = Root::new();
+        root.manifest("", 7, "Seven");
+        root.manifest("", 9, "Nine");
+        root.manifest("", 1493710, "Tool In A Shard");
+        let seven: &[(&str, &str)] = &[("type", "Game"), ("clienticon", HASH_A), ("icon", HASH_B)];
+        let nine: &[(&str, &str)] = &[("type", "game"), ("clienticon", HASH_B)];
+        let other: &[(&str, &str)] = &[("type", "DLC")];
+        let tool: &[(&str, &str)] = &[("type", "Tool")];
+        root.write(
+            "appcache/appinfo/appinfo_83.vdf",
+            shard(&[(5, other), (7, seven), (1493710, tool)]),
+        );
+        root.write("appcache/appinfo/appinfo_00.vdf", shard(&[(9, nine)]));
+        let ico_seven = root.write(&format!("steam/games/{HASH_A}.ico"), b"ico");
+        let ico_nine = root.write(&format!("steam/games/{HASH_B}.ico"), b"ico");
+        // The small JPEG that showed before the shards were read.
+        root.write(&format!("appcache/librarycache/7/{HASH_B}.jpg"), b"jpg");
+        let games = list(&root.0).unwrap();
+        assert_eq!(
+            games,
+            vec![
+                Game {
+                    appid: 9,
+                    name: "Nine".into(),
+                    icon: Some(ico_nine),
+                    cover: None
+                },
+                Game {
+                    appid: 7,
+                    name: "Seven".into(),
+                    icon: Some(ico_seven),
+                    cover: None
+                },
+            ],
+            "the .ico of each game, and the tool left out by its type"
+        );
+    }
+
+    #[test]
+    fn shards_win_over_appinfo_vdf_which_fills_what_they_lack() {
+        let root = Root::new();
+        let new: &[(&str, &str)] = &[("type", "game"), ("clienticon", HASH_A)];
+        let old: &[(&str, &str)] = &[("type", "game"), ("clienticon", HASH_B)];
+        root.write("appcache/appinfo/appinfo_10.vdf", shard(&[(7, new)]));
+        root.write(
+            "appcache/appinfo.vdf",
+            appinfo(APPINFO_V29, &[(7, old), (9, old)]),
+        );
+        assert_eq!(
+            client_icons(&root),
+            [
+                (7, Some(HASH_A.into())),
+                (8, None),
+                (9, Some(HASH_B.into()))
+            ]
+        );
+        // An older client: the one file alone, as before.
+        fs::remove_dir_all(root.0.join("appcache/appinfo")).unwrap();
+        assert_eq!(
+            client_icons(&root),
+            [
+                (7, Some(HASH_B.into())),
+                (8, None),
+                (9, Some(HASH_B.into()))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bad_shard_or_entry_is_left_out_and_the_rest_still_read() {
+        let game: &[(&str, &str)] = &[("type", "game"), ("clienticon", HASH_A)];
+        let apps: &[(u32, &[(&str, &str)])] = &[(7, game), (8, game)];
+        let good = shard(apps);
+        let data_at = shard_data_at(&good);
+        let found = Some(HASH_A.to_owned());
+        // (what is wrong, the shard, whether app 8 in the same shard is read)
+        let mut cases: Vec<(&str, Vec<u8>, bool)> = Vec::new();
+        let mut bad = good.clone();
+        patch(&mut bad, 0, APPINFO_V29);
+        cases.push(("another magic", bad, false));
+        cases.push(("cut short", good[..good.len() - 10].to_vec(), false));
+        cases.push(("cut inside the header", good[..20].to_vec(), false));
+        let mut bad = good.clone();
+        bad.push(0);
+        cases.push(("longer than its header says", bad, false));
+        let mut bad = good.clone();
+        patch(&mut bad, 16, 3);
+        cases.push(("more entries than index bytes", bad, false));
+        // One string over the limit, all of them present (empty ones added).
+        let mut bad = good.clone();
+        let strings = u32_at(&good, 24).unwrap();
+        let added = (MAX_STRINGS + 1 - strings) as usize;
+        bad.splice(data_at..data_at, std::iter::repeat_n(0, added));
+        patch(&mut bad, 24, MAX_STRINGS + 1);
+        let string_bytes = u32_at(&good, 28).unwrap();
+        patch(&mut bad, 28, string_bytes + added as u32);
+        cases.push(("too many strings", bad, false));
+        // The string table must be exactly the strings the header declares.
+        // These have one more string, which no entry uses, so that only the
+        // table's own form tells them from a good shard.
+        let mut padded = good.clone();
+        padded.splice(data_at..data_at, *b"zz\0");
+        let table_bytes = u32_at(&good, 28).unwrap();
+        patch(&mut padded, 28, table_bytes + 3);
+        let mut bad = padded.clone();
+        patch(&mut bad, 24, strings + 2);
+        cases.push(("one string fewer than declared", bad, false));
+        cases.push(("one string more than declared", padded.clone(), false));
+        let mut bad = padded.clone();
+        patch(&mut bad, 24, strings + 1);
+        bad[data_at + 2] = b'x';
+        cases.push(("a last string with no NUL", bad, false));
+        patch(&mut padded, 24, strings + 1);
+        let mut read = HashMap::new();
+        read_shard(
+            &Bytes::new(&padded),
+            &HashSet::from([7]),
+            &mut read,
+            &mut u64::MAX.clone(),
+        );
+        assert!(
+            read.contains_key(&7),
+            "with the count and the NUL right, that shard is read"
+        );
+        let mut bad = good.clone();
+        patch(&mut bad, SHARD_HEADER + 4, u32::MAX - 8);
+        cases.push(("an entry that starts outside the data", bad, true));
+        let mut bad = good.clone();
+        let size = u32_at(&bad, SHARD_HEADER + 8).unwrap();
+        patch(&mut bad, SHARD_HEADER + 8, size + 4096);
+        cases.push(("an entry that ends outside the data", bad, true));
+        let mut bad = good.clone();
+        patch(&mut bad, data_at + SHARD_ENTRY_HEADER + 1, u32::MAX);
+        cases.push(("a key outside the string table", bad, true));
+        // Over the entry limit, but inside the data and with valid
+        // KeyValues at its start: only the limit leaves it out.
+        let mut bad = good.clone();
+        let padding = MAX_APPINFO_ENTRY as usize + 1;
+        bad.extend(std::iter::repeat_n(0, padding));
+        let data_bytes = u32_at(&bad, 32).unwrap();
+        patch(&mut bad, 32, data_bytes + padding as u32);
+        patch(&mut bad, SHARD_HEADER + 8, MAX_APPINFO_ENTRY + 1);
+        cases.push(("an entry over the entry limit", bad, true));
+        for (what, bad, same_shard) in cases {
+            let root = Root::new();
+            root.write("appcache/appinfo/appinfo_00.vdf", bad);
+            root.write("appcache/appinfo/appinfo_01.vdf", shard(&[(9, game)]));
+            assert_eq!(
+                client_icons(&root),
+                [
+                    (7, None),
+                    (8, same_shard.then(|| HASH_A.to_owned())),
+                    (9, found.clone())
+                ],
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shard_is_parsed_no_further_than_its_data_and_each_app_once() {
+        let game: &[(&str, &str)] = &[("type", "game"), ("clienticon", HASH_A)];
+        let walked = |root: &Root, wanted: &HashSet<u32>| {
+            WALKED.with(|walked| walked.borrow_mut().clear());
+            let infos = app_infos(&root.0, wanted);
+            let walked: Vec<usize> = WALKED.with(|walked| walked.borrow_mut().drain(..).collect());
+            (infos, walked)
+        };
+        // An entry that does not parse: its first field has an unknown type.
+        let mut broken = vec![0xbb; 100];
+        broken[SHARD_ENTRY_HEADER] = 0x63;
+        let good = shard(&[(9, game)]);
+        let good_size = u32_at(&good, SHARD_HEADER + 8).unwrap() as usize;
+
+        // 200,000 index entries for one installed app, all at one entry.
+        let root = Root::new();
+        let mut data = broken.clone();
+        data.resize(1024 * 1024, 0);
+        let index = vec![(7, 0, 100); 200_000];
+        root.write(
+            "appcache/appinfo/appinfo_00.vdf",
+            raw_shard(&index, &["appinfo".into()], &data),
+        );
+        root.write("appcache/appinfo/appinfo_01.vdf", &good);
+        let (infos, sizes) = walked(&root, &HashSet::from([7, 9]));
+        assert_eq!(sizes, [100, good_size], "an app is tried once in a shard");
+        assert!(!infos.contains_key(&7));
+        assert_eq!(infos[&9].clienticon.as_deref(), Some(HASH_A));
+
+        // 5,000 installed apps whose entries are all the whole data region.
+        let root = Root::new();
+        let mut data = broken;
+        data.resize(64 * 1024, 0);
+        let size = data.len() as u32;
+        let index: Vec<(u32, u32, u32)> = (1000..6000).map(|appid| (appid, 0, size)).collect();
+        root.write(
+            "appcache/appinfo/appinfo_00.vdf",
+            raw_shard(&index, &["appinfo".into()], &data),
+        );
+        root.write("appcache/appinfo/appinfo_01.vdf", &good);
+        let wanted: HashSet<u32> = (1000..6000).chain([9]).collect();
+        let (infos, sizes) = walked(&root, &wanted);
+        assert_eq!(
+            sizes,
+            [data.len(), good_size],
+            "the entries tried in a shard are no longer than its data"
+        );
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[&9].clienticon.as_deref(), Some(HASH_A));
+    }
+
+    #[test]
+    fn shard_fields_are_the_first_of_their_name_in_any_case() {
+        let root = Root::new();
+        let seven: &[(&str, &str)] = &[
+            ("Type", "Game"),
+            ("type", "Tool"),
+            ("ClientIcon", HASH_A),
+            ("clienticon", HASH_B),
+            ("icon", HASH_B),
+        ];
+        root.write("appcache/appinfo/appinfo_00.vdf", shard(&[(7, seven)]));
+        assert_eq!(
+            app_infos(&root.0, &HashSet::from([7])).get(&7),
+            Some(&AppInfo {
+                kind: Some("Game".into()),
+                clienticon: Some(HASH_A.into()),
+                icon: Some(HASH_B.into())
+            })
+        );
+    }
+
+    #[test]
+    fn only_regular_shard_files_with_shard_names_are_read() {
+        let game: &[(&str, &str)] = &[("type", "game"), ("clienticon", HASH_A)];
+        let root = Root::new();
+        // A symlink in place of a shard, and names that are not a shard's.
+        let outside = root.write("outside.vdf", shard(&[(7, game)]));
+        fs::create_dir_all(root.0.join("appcache/appinfo")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.0.join("appcache/appinfo/appinfo_00.vdf"))
+            .unwrap();
+        for name in [
+            "appinfo_AB.vdf",
+            "appinfo_100.vdf",
+            "appinfo_0.vdf",
+            "appinfo_zz.vdf",
+            "appinfo_01.vdf.bak",
+            "appinfo.vdf",
+        ] {
+            root.write(&format!("appcache/appinfo/{name}"), shard(&[(8, game)]));
+        }
+        root.write("appcache/appinfo/appinfo_ff.vdf", shard(&[(9, game)]));
+        assert_eq!(
+            client_icons(&root),
+            [(7, None), (8, None), (9, Some(HASH_A.into()))]
+        );
+        // A symlink in place of the folder.
+        let linked = Root::new();
+        fs::create_dir_all(linked.0.join("appcache")).unwrap();
+        std::os::unix::fs::symlink(
+            root.0.join("appcache/appinfo"),
+            linked.0.join("appcache/appinfo"),
+        )
+        .unwrap();
+        assert_eq!(client_icons(&linked), [(7, None), (8, None), (9, None)]);
+    }
+
+    /// Writes a shard whose data region is padded with zeros (a sparse
+    /// file) so that the whole shard is `total` bytes.
+    fn write_padded(root: &Root, name: &str, mut shard: Vec<u8>, total: u64) {
+        let padding = (total - shard.len() as u64) as u32;
+        let data_bytes = u32_at(&shard, 32).unwrap();
+        patch(&mut shard, 32, data_bytes + padding);
+        let path = root.write(&format!("appcache/appinfo/{name}"), shard);
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(total)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_shard_over_its_size_limit_is_left_out() {
+        let game: &[(&str, &str)] = &[("type", "game"), ("clienticon", HASH_A)];
+        let root = Root::new();
+        write_padded(
+            &root,
+            "appinfo_00.vdf",
+            shard(&[(7, game)]),
+            MAX_SHARD_BYTES + 1,
+        );
+        write_padded(
+            &root,
+            "appinfo_01.vdf",
+            shard(&[(8, game)]),
+            MAX_SHARD_BYTES,
+        );
+        root.write("appcache/appinfo/appinfo_02.vdf", shard(&[(9, game)]));
+        assert_eq!(
+            client_icons(&root),
+            [
+                (7, None),
+                (8, Some(HASH_A.into())),
+                (9, Some(HASH_A.into()))
+            ]
+        );
+    }
+
+    #[test]
+    fn no_more_than_the_total_is_read_from_the_shards() {
+        // Five shards, each with one installed app whose entry is 15 MiB
+        // (valid at its start, then zeros in a sparse file): the fifth
+        // entry would pass the total and is not read. A small entry after
+        // it still fits.
+        let game: &[(&str, &str)] = &[("type", "game"), ("clienticon", HASH_A)];
+        let root = Root::new();
+        let entry = 15 * 1024 * 1024;
+        assert!(4 * entry < MAX_SHARDS_BYTES && 5 * entry > MAX_SHARDS_BYTES);
+        for appid in 1..=5 {
+            let mut shard = shard(&[(appid, game)]);
+            let size = u32_at(&shard, SHARD_HEADER + 8).unwrap();
+            patch(&mut shard, SHARD_HEADER + 8, entry as u32);
+            let total = shard.len() as u64 - u64::from(size) + entry;
+            write_padded(&root, &format!("appinfo_0{appid}.vdf"), shard, total);
+        }
+        root.write("appcache/appinfo/appinfo_06.vdf", shard(&[(9, game)]));
+        let infos = app_infos(&root.0, &HashSet::from([1, 2, 3, 4, 5, 9]));
+        let mut found: Vec<u32> = infos.keys().copied().collect();
+        found.sort();
+        assert_eq!(found, [1, 2, 3, 4, 9]);
+    }
+
+    #[test]
+    fn only_the_parts_of_a_shard_an_app_needs_are_read_and_every_byte_counts() {
+        let game: &[(&str, &str)] = &[("type", "game"), ("clienticon", HASH_A)];
+        let shard = shard(&[(7, game), (8, game)]);
+        let index_end = (SHARD_HEADER + 2 * SHARD_INDEX_ENTRY) as u64;
+        let strings = u64::from(u32_at(&shard, 28).unwrap());
+        let entry = u64::from(u32_at(&shard, SHARD_HEADER + 8).unwrap());
+        let data_at = shard_data_at(&shard);
+        // (apps added, bytes delivered); the budget must lose what was
+        // delivered, and no more may be delivered than it had.
+        let read = |file: Bytes, wanted: &[u32], have: &[u32], budget: u64| {
+            let mut left = budget;
+            let mut out: HashMap<u32, AppInfo> = have
+                .iter()
+                .map(|&appid| (appid, AppInfo::default()))
+                .collect();
+            read_shard(
+                &file,
+                &wanted.iter().copied().collect(),
+                &mut out,
+                &mut left,
+            );
+            let delivered = file.delivered.get();
+            assert!(delivered <= budget, "{delivered} of {budget} delivered");
+            assert_eq!(budget - left, delivered, "the budget loses what is read");
+            (out.len() - have.len(), delivered)
+        };
+        let whole = Bytes::new(&shard);
+        assert_eq!(
+            read(whole, &[7, 9], &[], 1 << 20),
+            (1, index_end + strings + entry),
+            "an app of this shard: the index, the strings and its entry"
+        );
+        assert_eq!(
+            read(Bytes::new(&shard), &[5, 9], &[], 1 << 20),
+            (0, index_end),
+            "no app of this shard: the header and the index"
+        );
+        assert_eq!(
+            read(Bytes::new(&shard), &[7, 8], &[7, 8], 1 << 20),
+            (0, index_end),
+            "only apps that are already found: the header and the index"
+        );
+        // Reads that deliver a few bytes at a time give the same.
+        let mut slow = Bytes::new(&shard);
+        slow.most = 7;
+        assert_eq!(
+            read(slow, &[7, 8], &[], 1 << 20),
+            (2, index_end + strings + 2 * entry)
+        );
+        // A read that fails after part of the shard: that part still counts.
+        for (fails_at, added, delivered) in [
+            (20, 0, 20),
+            (SHARD_HEADER + 30, 0, SHARD_HEADER as u64 + 30),
+            (data_at + 5, 0, index_end + strings + 5),
+            (
+                data_at + entry as usize + 5,
+                1,
+                index_end + strings + entry + 5,
+            ),
+        ] {
+            let mut failing = Bytes::new(&shard);
+            failing.fails_at = fails_at;
+            assert_eq!(
+                read(failing, &[7, 8], &[], 1 << 20),
+                (added, delivered),
+                "a failure at byte {fails_at}"
+            );
+        }
+        // A file that is not as long as its header says: nothing after the
+        // header is read, whichever way it differs.
+        for len in [shard.len() as u64 - 1, shard.len() as u64 + 1] {
+            let mut other = Bytes::new(&shard);
+            other.len = len;
+            assert_eq!(read(other, &[7, 8], &[], 1 << 20), (0, SHARD_HEADER as u64));
+        }
+        // A file cut after its length was read: the entry that is not all
+        // there is left out.
+        let mut cut = Bytes::new(&shard[..shard.len() - 10]);
+        cut.len = shard.len() as u64;
+        assert_eq!(
+            read(cut, &[7, 8], &[], 1 << 20),
+            (1, index_end + strings + 2 * entry - 10)
+        );
+        // A read that would pass what the total has left is not made.
+        let needed = index_end + strings + 2 * entry;
+        for (budget, added, delivered) in [
+            (needed, 2, needed),
+            (needed - 1, 1, needed - entry),
+            (index_end + strings - 1, 0, index_end),
+            (index_end - 1, 0, SHARD_HEADER as u64),
+            (10, 0, 0),
+        ] {
+            assert_eq!(
+                read(Bytes::new(&shard), &[7, 8], &[], budget),
+                (added, delivered),
+                "a total with {budget} bytes left"
+            );
+        }
+    }
+
+    #[test]
+    fn an_index_entry_out_of_range_does_not_hide_a_later_one_for_its_app() {
+        let game: &[(&str, &str)] = &[("type", "game"), ("clienticon", HASH_A)];
+        let good = shard(&[(7, game)]);
+        let size = u32_at(&good, SHARD_HEADER + 8).unwrap();
+        let data_at = shard_data_at(&good);
+        let mut table = Vec::new();
+        common_kv(7, game, Some(&mut table));
+        // The data: the entry, then zeros up to one byte over the entry limit.
+        let mut data = good[data_at..].to_vec();
+        data.resize(MAX_APPINFO_ENTRY as usize + 1, 0);
+        let index = [
+            (7, u32::MAX - 8, size),
+            (7, data.len() as u32 - 4, size),
+            (7, 0, MAX_APPINFO_ENTRY + 1),
+            // Too short for the SHA-1 and an end marker.
+            (7, 0, 0),
+            (7, 0, SHARD_ENTRY_HEADER as u32),
+            (7, 0, size),
+            (7, 0, size),
+        ];
+        let mut infos = HashMap::new();
+        WALKED.with(|walked| walked.borrow_mut().clear());
+        read_shard(
+            &Bytes::new(&raw_shard(&index, &table, &data)),
+            &HashSet::from([7]),
+            &mut infos,
+            &mut u64::MAX.clone(),
+        );
+        assert_eq!(infos[&7].clienticon.as_deref(), Some(HASH_A));
+        let walked: Vec<usize> = WALKED.with(|walked| walked.borrow_mut().drain(..).collect());
+        assert_eq!(walked, [size as usize], "and it is parsed once");
+    }
+
+    #[test]
+    fn an_entry_that_names_another_app_is_refused() {
+        let seven: &[(&str, &str)] = &[("type", "game"), ("clienticon", HASH_A)];
+        let eight: &[(&str, &str)] = &[("type", "DLC"), ("clienticon", HASH_B)];
+        let good = shard(&[(8, eight), (7, seven)]);
+        let data_at = shard_data_at(&good);
+        let entry = |k: usize| {
+            let at = SHARD_HEADER + k * SHARD_INDEX_ENTRY;
+            (
+                u32_at(&good, at + 4).unwrap(),
+                u32_at(&good, at + 8).unwrap(),
+            )
+        };
+        let ((at_8, size_8), (at_7, size_7)) = (entry(0), entry(1));
+        let mut table = Vec::new();
+        common_kv(8, eight, Some(&mut table));
+        common_kv(7, seven, Some(&mut table));
+        let read = |index: &[(u32, u32, u32)], wanted: &[u32]| {
+            let mut infos = HashMap::new();
+            read_shard(
+                &Bytes::new(&raw_shard(index, &table, &good[data_at..])),
+                &wanted.iter().copied().collect(),
+                &mut infos,
+                &mut u64::MAX.clone(),
+            );
+            let field = |appid: u32| infos.get(&appid).map(|i: &AppInfo| i.clienticon.clone());
+            (field(7), field(8))
+        };
+        // App 7's index entry points at app 8's entry.
+        assert_eq!(
+            read(&[(7, at_8, size_8)], &[7]),
+            (None, None),
+            "app 7 gets nothing from app 8's entry"
+        );
+        assert_eq!(
+            read(&[(8, at_8, size_8)], &[8]),
+            (None, Some(Some(HASH_B.into()))),
+            "which is app 8's"
+        );
+        assert_eq!(
+            read(&[(7, at_8, size_8), (7, at_7, size_7)], &[7]),
+            (Some(Some(HASH_A.into())), None),
+            "and its own entry later in the shard is still used"
+        );
+        // An entry without the field is the app its index entry names.
+        assert_eq!(
+            entry_info(entry_of(vec![(
+                "appinfo",
+                Val::Obj(vec![(
+                    "common",
+                    Val::Obj(vec![("type", Val::Text("game"))])
+                )])
+            )]))
+            .and_then(|info| info.kind)
+            .as_deref(),
+            Some("game")
+        );
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_read_does_not_end_its_shard() {
+        let game: &[(&str, &str)] = &[("type", "game"), ("clienticon", HASH_A)];
+        let found = |infos: HashMap<u32, AppInfo>| {
+            let mut found: Vec<u32> = infos.keys().copied().collect();
+            found.sort();
+            found
+        };
+        // The index names app 8 first; its entry is last in the data, and
+        // the file is cut inside it after its length was read.
+        let whole = shard(&[(7, game), (8, game)]);
+        let mut reordered = whole.clone();
+        let (first, second) = (SHARD_HEADER, SHARD_HEADER + SHARD_INDEX_ENTRY);
+        reordered.copy_within(second..second + SHARD_INDEX_ENTRY, first);
+        reordered[second..second + SHARD_INDEX_ENTRY]
+            .copy_from_slice(&whole[first..first + SHARD_INDEX_ENTRY]);
+        let mut cut = Bytes::new(&reordered[..reordered.len() - 10]);
+        cut.len = reordered.len() as u64;
+        let mut infos = HashMap::new();
+        read_shard(
+            &cut,
+            &HashSet::from([7, 8]),
+            &mut infos,
+            &mut u64::MAX.clone(),
+        );
+        assert_eq!(found(infos), [7]);
+
+        // App 8's entry is 4096 bytes and first in the index; the total has
+        // room for app 7's small entry only.
+        let small = shard(&[(7, game)]);
+        let size = u32_at(&small, SHARD_HEADER + 8).unwrap();
+        let mut table = Vec::new();
+        common_kv(7, game, Some(&mut table));
+        let mut data = vec![0; 4096];
+        data.extend_from_slice(&small[shard_data_at(&small)..]);
+        let shard = raw_shard(&[(8, 0, 4096), (7, 4096, size)], &table, &data);
+        let mut budget = (shard.len() - data.len()) as u64 + u64::from(size) + 100;
+        let mut infos = HashMap::new();
+        read_shard(
+            &Bytes::new(&shard),
+            &HashSet::from([7, 8]),
+            &mut infos,
+            &mut budget,
+        );
+        assert_eq!(found(infos), [7]);
+    }
+
+    #[test]
+    fn a_directory_or_a_fifo_with_a_shard_name_is_not_read() {
+        let game: &[(&str, &str)] = &[("type", "game"), ("clienticon", HASH_A)];
+        let root = Root::new();
+        let dir = root.0.join("appcache/appinfo");
+        fs::create_dir_all(dir.join("appinfo_00.vdf")).unwrap();
+        // A FIFO with no writer: opening it for reading would block.
+        rfs::mknodat(
+            rfs::CWD,
+            dir.join("appinfo_01.vdf"),
+            FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        root.write("appcache/appinfo/appinfo_02.vdf", shard(&[(9, game)]));
+        assert_eq!(
+            client_icons(&root),
+            [(7, None), (8, None), (9, Some(HASH_A.into()))]
+        );
+        // Both are refused when opened, before any read.
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let dir = rfs::open(&dir, flags, Mode::empty()).unwrap();
+        for name in ["appinfo_00.vdf", "appinfo_01.vdf"] {
+            assert!(open_shard(&dir, name).is_err(), "{name}");
+        }
+        assert!(open_shard(&dir, "appinfo_02.vdf").is_ok());
+    }
+
+    #[test]
+    fn utf16_text_in_a_shard_is_read_like_utf8() {
+        let root = Root::new();
+        root.manifest("", 7, "Dedicated Server");
+        root.manifest("", 9, "Nine");
+        root.write(
+            "appcache/appinfo/appinfo_00.vdf",
+            shard_of(7, entry(vec![("type", Val::Wide("Tool"))])),
+        );
+        root.write(
+            "appcache/appinfo/appinfo_01.vdf",
+            shard_of(
+                9,
+                entry(vec![
+                    ("type", Val::Wide("game")),
+                    ("clienticon", Val::Wide(HASH_A)),
+                    ("icon", Val::Wide(HASH_B)),
+                ]),
+            ),
+        );
+        let ico = root.write(&format!("steam/games/{HASH_A}.ico"), b"ico");
+        root.write(&format!("appcache/librarycache/9/{HASH_B}.jpg"), b"jpg");
+        assert_eq!(
+            list(&root.0).unwrap(),
+            vec![Game {
+                appid: 9,
+                name: "Nine".into(),
+                icon: Some(ico),
+                cover: None
+            }],
+            "the tool is left out by its type, and the game has its .ico"
+        );
+        assert_eq!(
+            entry_info(entry(vec![("icon", Val::Wide(HASH_B))]))
+                .unwrap()
+                .icon
+                .as_deref(),
+            Some(HASH_B)
+        );
+    }
+
+    #[test]
+    fn shard_values_have_the_width_of_their_type() {
+        // A field after each kind of value is found only when that value's
+        // bytes are passed over exactly.
+        let found = Some(HASH_A.to_owned());
+        for (what, value) in [
+            ("an integer", Val::Four(0x02)),
+            ("a float", Val::Four(0x03)),
+            ("a pointer", Val::Four(0x04)),
+            ("a colour", Val::Four(0x06)),
+            ("a 64-bit unsigned integer", Val::Eight(0x07)),
+            ("a 64-bit integer", Val::Eight(0x0a)),
+            ("UTF-16 text", Val::Wide("a\u{800}b")),
+            ("UTF-16 text of no characters", Val::Wide("")),
+            ("an object", Val::Obj(vec![("x", Val::Text("y"))])),
+            (
+                "an object ended by 0x0b",
+                Val::ObjEndedBy0b(vec![("x", Val::Text("y"))]),
+            ),
+        ] {
+            let info = entry_info(entry(vec![
+                ("other", value),
+                ("clienticon", Val::Text(HASH_A)),
+            ]));
+            assert_eq!(info.and_then(|info| info.clienticon), found, "{what}");
+        }
+        assert_eq!(
+            entry_info(entry(vec![("other", Val::Four(0x09))])),
+            None,
+            "an unknown type"
+        );
+    }
+
+    #[test]
+    fn shard_nesting_is_bounded() {
+        // Closed objects, so only the depth bound can refuse the deeper one.
+        let nested = |depth: usize| {
+            let mut bytes = [0x00u8, 0, 0, 0, 0].repeat(depth);
+            bytes.extend(std::iter::repeat_n(0x08, depth + 1));
+            bytes
+        };
+        let walk = |bytes: &[u8]| {
+            let mut found = Common::default();
+            walk_shard_object(bytes, &mut 0, &[ShardKey::Other], Level::Top, 0, &mut found)
+        };
+        assert_eq!(walk(&nested(MAX_DEPTH)), Some(()));
+        assert_eq!(walk(&nested(MAX_DEPTH + 1)), None);
+    }
+
+    #[test]
+    fn only_the_first_section_and_field_of_a_name_count_in_a_shard() {
+        let info = |common: Vec<(&str, Val)>| entry_info(entry(common)).unwrap();
+        // A type that is not text is an absent type, also before a text one.
+        assert_eq!(
+            info(vec![("type", Val::Four(0x02)), ("type", Val::Text("game"))]).kind,
+            None
+        );
+        assert_eq!(
+            info(vec![
+                ("type", Val::Obj(vec![("type", Val::Text("game"))])),
+                ("type", Val::Text("game"))
+            ])
+            .kind,
+            None
+        );
+        assert_eq!(
+            info(vec![
+                ("clienticon", Val::Eight(0x07)),
+                ("clienticon", Val::Text(HASH_A))
+            ])
+            .clienticon,
+            None
+        );
+        // Only the first `common`, in the first `appinfo`.
+        let first: Vec<(&str, Val)> = vec![("type", Val::Text("game"))];
+        let second: Vec<(&str, Val)> = vec![
+            ("type", Val::Text("Tool")),
+            ("clienticon", Val::Text(HASH_A)),
+        ];
+        let game = AppInfo {
+            kind: Some("game".into()),
+            ..AppInfo::default()
+        };
+        assert_eq!(
+            entry_info(entry_of(vec![(
+                "appinfo",
+                Val::Obj(vec![
+                    ("common", Val::Obj(first)),
+                    ("Common", Val::Obj(second))
+                ])
+            )])),
+            Some(game)
+        );
+        let first: Vec<(&str, Val)> = vec![("other", Val::Text("x"))];
+        let second: Vec<(&str, Val)> =
+            vec![("common", Val::Obj(vec![("type", Val::Text("game"))]))];
+        assert_eq!(
+            entry_info(entry_of(vec![
+                ("appinfo", Val::Obj(first)),
+                ("AppInfo", Val::Obj(second)),
+                ("common", Val::Obj(vec![("type", Val::Text("game"))]))
+            ])),
+            Some(AppInfo::default()),
+            "a `common` outside the first `appinfo` is not the app's"
+        );
+    }
+
+    #[test]
+    fn only_short_checked_text_is_kept_from_a_shard() {
+        let info = |common: Vec<(&str, Val)>| entry_info(entry(common)).unwrap();
+        // An icon is kept only as a hash.
+        let long = format!("{HASH_A}0");
+        let not_hex = "g".repeat(40);
+        let wide = "\u{130}".repeat(40);
+        for value in [&long, &HASH_A[1..], not_hex.as_str(), "", wide.as_str()] {
+            for field in ["clienticon", "icon"] {
+                let got = info(vec![(field, Val::Text(value))]);
+                assert_eq!((got.clienticon, got.icon), (None, None), "{value:?}");
+                let got = info(vec![(field, Val::Wide(value))]);
+                assert_eq!((got.clienticon, got.icon), (None, None), "wide {value:?}");
+            }
+        }
+        // A type is kept up to the limit; a longer one is a type that is not
+        // kept, which is not the same as no type.
+        let most = "t".repeat(MAX_TYPE_CHARS);
+        let over = "t".repeat(MAX_TYPE_CHARS + 1);
+        for wide in [false, true] {
+            let text = |value| {
+                if wide {
+                    Val::Wide(value)
+                } else {
+                    Val::Text(value)
+                }
+            };
+            assert_eq!(
+                info(vec![("type", text(&most))]).kind.as_deref(),
+                Some(most.as_str())
+            );
+            let unknown = info(vec![("type", text(&over))]);
+            assert_eq!(unknown.kind.as_deref(), Some(""));
+            assert!(!is_game(Some(&unknown), "Some Game"));
+        }
+        assert_eq!(info(vec![]).kind, None);
+        assert!(is_game(Some(&info(vec![])), "Some Game"));
+
+        // A shard whose fields fill a megabyte each with bytes that are not
+        // UTF-8, beside a real one: nothing of them is kept.
+        let root = Root::new();
+        let huge = vec![0xff; 1024 * 1024];
+        root.write(
+            "appcache/appinfo/appinfo_00.vdf",
+            shard_of(
+                7,
+                entry(vec![
+                    ("type", Val::TextBytes(huge.clone())),
+                    ("clienticon", Val::TextBytes(huge.clone())),
+                    ("icon", Val::TextBytes(huge)),
+                ]),
+            ),
+        );
+        let game: &[(&str, &str)] = &[("type", "game"), ("clienticon", HASH_A)];
+        root.write("appcache/appinfo/appinfo_01.vdf", shard(&[(9, game)]));
+        let infos = app_infos(&root.0, &HashSet::from([7, 9]));
+        assert_eq!(
+            infos.get(&7),
+            Some(&AppInfo {
+                kind: Some(String::new()),
+                clienticon: None,
+                icon: None
+            })
+        );
+        assert_eq!(infos[&9].clienticon.as_deref(), Some(HASH_A));
     }
 
     #[test]

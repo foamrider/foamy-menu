@@ -263,7 +263,8 @@ Item {
 
   function decorated(id) {
     var c = backend.candidatesById[id] || backend.scopeItem(id) || backend.settingItem(id)
-    return c ? RootSearch.decorate(c, backend.searchContext(), backend.deps) : null
+    const ctx = backend.searchContext()
+    return c && RootSearch.isEnabled(c, ctx) ? RootSearch.decorate(c, ctx, backend.deps) : null
   }
 
   // Plain English text in the picked language (the catalogs are keyed by it).
@@ -882,6 +883,12 @@ Item {
     if (!candidate || shownIdentity !== (candidate.menuIdentity || ""))
       throw new Error("Unknown command " + id)
 
+    // Recheck the base as well as the target when an Alt row or its confirmation was held.
+    if (data.altFrom) {
+      const base = backend.decorated(data.altFrom.id)
+      if (!base || base.menuIdentity !== data.altFrom.menuIdentity || !base.alt || base.alt.id !== id)
+        throw new Error("Unknown command " + id)
+    }
     if (candidate.kind === "setting")
       return backend.settingAction(candidate, action, data)
     if (candidate.kind === "settings-action" && action === "open")
@@ -907,6 +914,11 @@ Item {
               style: "failure",
               title: backend.tr("%1 is already set up", [candidate.title])
             }
+          }
+        const confirm = !data.confirmed && RootSearch.confirmationFor(id, action)
+        if (confirm)
+          return {
+            confirm: confirm
           }
         backend.recordVisit(id, query)
         // Apps opens as a grid inside the launcher, not the dock's own window.
@@ -1254,6 +1266,9 @@ Item {
         return RootSearch.aboutFor(candidate, nowMs)
       },
       performAction: function (data) {
+        // A menu open checks the displayed row and its current guards before asking.
+        if (data && String(data.id).startsWith("omarchy:") && (data.action || "open") === "open")
+          return backend.performAction(data)
         // Destructive commands come back as a confirmation unless confirmed.
         if (!(data && data.confirmed)) {
           var confirm = RootSearch.confirmationFor(String(data && data.id || ""), String(data && data.action || "open"))

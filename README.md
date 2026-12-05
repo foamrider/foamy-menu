@@ -17,7 +17,7 @@ The bundled flea-search helper retains its license and provenance in `search/`.
 
 ## Install and use
 
-Requires Omarchy 4.5 with Quickshell and the stock menu components.
+Requires Omarchy 4.5 or 4.6 with Quickshell and the stock menu components.
 Search uses the bundled helper (`bin/x86_64/` and `bin/aarch64/foamy-menu-search`,
 static binaries, no Rust needed) in every view: the root search, submenus,
 the Apps grid, a scope's items and the settings. It starts with the first
@@ -254,9 +254,18 @@ run, about 10 ms, when the launcher starts and each time it opens, so a newly
 installed game shows up). It finds Steam in `~/.steam/steam`,
 `~/.local/share/Steam` or the Flatpak's folder, reads every library in
 `steamapps/libraryfolders.vdf` and its `appmanifest_*.acf` files, and takes
-from `appcache/appinfo.vdf` what each app is (tools such as Proton and the
+from Steam's app info what each app is (tools such as Proton and the
 Steam Linux Runtime are left out) and its high-resolution icon
-(`steam/games/<hash>.ico`). Covers come from Steam's own cache,
+(`steam/games/<hash>.ico`). The app info is the folder `appcache/appinfo/`
+(`appinfo_00.vdf` … `appinfo_ff.vdf`) of current Steam clients, then, for
+apps it lacks, the file `appcache/appinfo.vdf` of older ones. A file there
+that cannot be read or is not in the expected form is left out without a
+message; its games are still listed. Of each file in the folder only the
+index, the string table and the entries of installed games are read, at most
+64 MiB from the folder in one run (`appcache/appinfo.vdf` has its own limits).
+A game whose entry would pass that is looked up in `appcache/appinfo.vdf`
+when that file is present; without an entry there it has no `.ico` and shows
+the small JPEG icon from Steam's cache when that exists. Covers come from Steam's own cache,
 `appcache/librarycache/<appid>/`, so a game shows its cover once Steam has
 shown it. Only installed games are listed. `FOAMY_STEAM_ROOT` names another
 Steam folder (for tests).
@@ -429,7 +438,15 @@ application library. The runtime tests check these against the installed host.
 Menu entries' `when`, `checked` and `disabled` conditions run as one batch
 that the stock menu's `MenuModel.js` builds; if that file is missing or
 fails, Foamy builds an equivalent batch itself, so the conditions keep
-working.
+working. A menu or translation reload keeps the last results for unchanged
+conditions. A guarded action whose command or ancestry changes waits for a
+successful refresh.
+
+On Omarchy 4.6, hold Alt on a menu row to show its configured alternate
+action and its checkmark. Alt+Enter, Alt+click and Alt+Ctrl+1 through
+Alt+Ctrl+9 run the alternate action. **Run** in the Actions panel opens the
+base action. Reboot offers firmware setup on supported machines and asks for
+confirmation before restarting.
 
 ## Side-by-side Omacast
 
@@ -530,8 +547,9 @@ to null, saves the zoom, an alias and a favorite, and checks that long
 searches are not saved; last it replaces calculator.json with a history
 that holds a null entry and deletes the calculation after it.
 The tests use the foamy-kit harness (`FOAMY_KIT`, default `~/GitHub/Personal/foamy-kit`).
-They run on Omarchy 4.5: `FOAMY_HOST_45` (a shell directory), else
-`$OMARCHY_TEST_ROOT/shell`, else the installed `/usr/share/omarchy/shell`.
+They use the installed Omarchy shell by default. Set `OMARCHY_TEST_ROOT` to
+a package root containing `shell/`, or `FOAMY_HOST_45` or `FOAMY_HOST_46`
+to an extracted shell directory.
 
 After source edits, restart the shell to clear Quickshell's QML cache.
 No upstream installation or migration scripts are included in Foamy's CLI.
