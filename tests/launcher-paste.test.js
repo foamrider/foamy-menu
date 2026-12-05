@@ -29,7 +29,7 @@ function harness() {
   const toasts = []
   const window = {
     query: "prefix ", cursorPos: 7, keepCursor: false, view: { kind: "root" }, historyIndex: 0,
-    actionPanelOpen: false, dropdownOpen: false, toastPanelOpen: false, aboutOpen: false,
+    overlay: { kind: "" }, closeOverlay() { window.overlay = { kind: "" } },
     gridView: false, editing: false, vim: false, shown: true, editRevision: 0, pasteRevision: -1,
     rebuild: reset => changes.push(reset), isTyping: () => false,
     isActionPanelKey: () => false, direction: () => 0,
@@ -49,20 +49,21 @@ function harness() {
   const handlers = [...source.matchAll(/^ {2}on([A-Z]\w*)Changed: window\.editRevision\+\+$/gm)].map(m => m[1].charAt(0).toLowerCase() + m[1].slice(1))
   for (const name of ["query", ...handlers]) counted(window, name)
   // A popup list's Loader (the action panel, the filter list, the toast
-  // actions): no item while closed, a new one each time it opens.
-  const loader = (open) => {
+  // actions), by its overlay kind: no item while closed, a new one each
+  // time it opens.
+  const loader = (kind) => {
     let panel = null
     return {
       get item() {
-        if (!window[open]) panel = null
+        if (window.overlay.kind !== kind) panel = null
         else if (!panel) panel = { filter: "" }
         return panel
       }
     }
   }
-  const actionPanel = loader("actionPanelOpen")
-  const dropdown = loader("dropdownOpen")
-  const toastPanel = loader("toastPanelOpen")
+  const actionPanel = loader("actions")
+  const dropdown = loader("filter")
+  const toastPanel = loader("toast")
   const clipboardReader = {
     busy: false, reads: 0,
     start() { if (this.busy) return false; this.busy = true; this.reads++; return true },
@@ -166,7 +167,7 @@ test("clipboard paste also works in submenu queries and alias editing", () => {
 
 test("action-panel paste edits its filter without changing the query", () => {
   const h = harness()
-  h.window.actionPanelOpen = true
+  h.window.overlay = { kind: "actions" }
   h.actionPanel.item.filter = "Find "
   h.press("V", h.Qt.ControlModifier)
   h.read("Copy Result")
@@ -178,9 +179,9 @@ test("action-panel paste edits its filter without changing the query", () => {
 // The root filter list (Ctrl+P) and the toast actions (Ctrl+T) take typed
 // text into their filter; a paste goes there too.
 test("a paste with the filter list or the toast actions open edits that list's filter, as typing does", () => {
-  for (const [open, list] of [["dropdownOpen", "dropdown"], ["toastPanelOpen", "toastPanel"]]) {
+  for (const [open, list] of [["filter", "dropdown"], ["toast", "toastPanel"]]) {
     const h = harness()
-    h.window[open] = true
+    h.window.overlay = { kind: open }
     h.window.isTyping = event => !!event.text
     h.type("A")
     assert.equal(h[list].item.filter, "A", open + ": typing goes to the list's filter")
@@ -194,7 +195,7 @@ test("a paste with the filter list or the toast actions open edits that list's f
 
 test("with the About panel open, Ctrl+V reads nothing, as typing changes nothing", () => {
   const h = harness()
-  h.window.aboutOpen = true
+  h.window.overlay = { kind: "about" }
   h.window.isTyping = event => !!event.text
   assert.equal(h.type("x"), true)
   assert.equal(h.press("V", h.Qt.ControlModifier), true)
@@ -242,10 +243,12 @@ test("a late result is dropped when the launcher moved on", () => {
     "a cursor move": h => { h.window.cursorPos = 0 },
     "another view": h => { h.window.view = { kind: "menu" } },
     "the same kind of view, pushed again": h => { h.window.view = { kind: "root" } },
-    "the action panel opening": h => { h.window.actionPanelOpen = true },
-    "the filter list opening": h => { h.window.dropdownOpen = true },
-    "the toast actions opening": h => { h.window.toastPanelOpen = true },
-    "the About panel opening": h => { h.window.aboutOpen = true },
+    "the action panel opening": h => { h.window.overlay = { kind: "actions" } },
+    "the filter list opening": h => { h.window.overlay = { kind: "filter" } },
+    "the toast actions opening": h => { h.window.overlay = { kind: "toast" } },
+    "a confirmation opening": h => { h.window.alert = { spec: {} } },
+    "a confirmation opened and cancelled": h => { h.window.alert = { spec: {} }; h.window.alert = null },
+    "the About panel opening": h => { h.window.overlay = { kind: "about" } },
     "the launcher closing": h => { h.window.shown = false },
     "a cancelled paste": h => { h.window.cancelPaste() }
   }
@@ -264,11 +267,11 @@ test("a late result is dropped when the launcher moved on", () => {
 })
 
 test("a result for a filter list or toast actions that closed is dropped", () => {
-  for (const open of ["dropdownOpen", "toastPanelOpen"]) {
+  for (const open of ["filter", "toast"]) {
     const h = harness()
-    h.window[open] = true
+    h.window.overlay = { kind: open }
     h.press("V", h.Qt.ControlModifier)
-    h.window[open] = false
+    h.window.overlay = { kind: "" }
     h.read("late")
     assert.equal(h.window.query, "prefix ", open)
     assert.deepEqual(h.changes, [], open)
@@ -277,7 +280,7 @@ test("a result for a filter list or toast actions that closed is dropped", () =>
 
 test("a filter edit in the action panel drops a late result", () => {
   const h = harness()
-  h.window.actionPanelOpen = true
+  h.window.overlay = { kind: "actions" }
   h.press("V", h.Qt.ControlModifier)
   h.window.isTyping = event => !!event.text
   assert.equal(h.type("c"), true)
@@ -288,11 +291,11 @@ test("a filter edit in the action panel drops a late result", () => {
 
 test("a result for an action panel that closed and opened again is dropped", () => {
   const h = harness()
-  h.window.actionPanelOpen = true
+  h.window.overlay = { kind: "actions" }
   h.press("V", h.Qt.ControlModifier)
-  h.window.actionPanelOpen = false
+  h.window.overlay = { kind: "" }
   assert.equal(h.actionPanel.item, null)
-  h.window.actionPanelOpen = true
+  h.window.overlay = { kind: "actions" }
   h.read("late")
   assert.equal(h.actionPanel.item.filter, "")
 })
