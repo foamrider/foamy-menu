@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Offscreen integration test of Foamy Menu around the host's real stock
-menu, on Omarchy 4.5 (QML only).
+menu, on Omarchy 4.5 or 4.6 (QML only).
 
   tests/runtime.py [--shots DIR] [--plugin DIR] [--shell QML]
 
-The host is FOAMY_HOST_45, else $OMARCHY_TEST_ROOT/shell, else the installed
-/usr/share/omarchy/shell.
+The kit selects the configured test shell or the installed release.
 
 Uses the foamy-kit harness (FOAMY_KIT, default ~/GitHub/Personal/foamy-kit):
 temp HOME/XDG/runtime dirs, offscreen Qt, no Wayland/Hyprland variables.
@@ -31,10 +30,6 @@ import sys
 
 PLUGIN = Path(__file__).resolve().parents[1]
 KIT = Path(os.environ.get("FOAMY_KIT", Path.home() / "GitHub/Personal/foamy-kit"))
-# Set before the harness reads its hosts.
-if not os.environ.get("FOAMY_HOST_45"):
-    _root = os.environ.get("OMARCHY_TEST_ROOT")
-    os.environ["FOAMY_HOST_45"] = str(Path(_root) / "shell") if _root else "/usr/share/omarchy/shell"
 SHELL_STUB = """#!/bin/sh
 case "$1 $2" in
   "shell summon"|"shell toggle") printf '%s\\n' "$*" >> "$FOAMY_MENU_TEST_ACTION_LOG" ;;
@@ -111,10 +106,11 @@ def build(run):
     )
 
 
-def run_host(host_name, shots, plugin, shell_path):
+def run_host(shots, plugin, shell_path):
     sys.path.insert(0, str(KIT / "preview"))
     import harness
 
+    host_name = harness.test_host()
     extra = {
         "menu.jsonc": '{"apps":{"label":"Apps","provider":"apps"}}\n',
         "shell.json": '{"version":1,"bar":{"layout":{"left":[{"id":"foamy.menu","width":360}]}}}\n',
@@ -124,7 +120,7 @@ def run_host(host_name, shots, plugin, shell_path):
     )
     build(run)
     if shots:
-        out = Path(shots) / host_name
+        out = Path(shots) / run.host_name
         out.mkdir(parents=True, exist_ok=True)
         run.env["FOAMY_MENU_SHOTS"] = str(out)
     run.run(timeout=120)
@@ -144,7 +140,7 @@ def run_host(host_name, shots, plugin, shell_path):
     if refused:
         run.ok = False
         result += f"; host commands without a stand-in: {refused!r}"
-    print(f"{'PASS' if run.ok else 'FAIL'} runtime {host_name}: {result}")
+    print(f"{'PASS' if run.ok else 'FAIL'} runtime {run.host_name}: {result}")
     for line in run.log.splitlines():
         if "FOAMY SHOT " in line:
             print("    shot " + line.split("FOAMY SHOT ", 1)[1])
@@ -159,9 +155,6 @@ def run_host(host_name, shots, plugin, shell_path):
     return True
 
 
-HOST = "4.5"
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--shots")
@@ -171,7 +164,7 @@ def main():
     if not (KIT / "preview/harness.py").exists():
         print(f"SKIP: foamy-kit harness not found at {KIT} (set FOAMY_KIT)")
         return 0
-    return 0 if run_host(HOST, args.shots, Path(args.plugin).resolve(), args.shell) else 1
+    return 0 if run_host(args.shots, Path(args.plugin).resolve(), args.shell) else 1
 
 
 if __name__ == "__main__":

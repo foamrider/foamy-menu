@@ -36,9 +36,6 @@ import sys
 
 PLUGIN = Path(__file__).resolve().parents[1]
 KIT = Path(os.environ.get("FOAMY_KIT", Path.home() / "GitHub/Personal/foamy-kit"))
-if not os.environ.get("FOAMY_HOST_45"):
-    _root = os.environ.get("OMARCHY_TEST_ROOT")
-    os.environ["FOAMY_HOST_45"] = str(Path(_root) / "shell") if _root else "/usr/share/omarchy/shell"
 
 NEWER = '{"schemaVersion": 7, "items": ["from a newer build"]}\n'
 OUTSIDE = '{"schemaVersion":1,"items":["outside"]}'
@@ -594,7 +591,7 @@ CALCULATOR = json.dumps(
 
 
 def store_run(harness):
-    run = harness.Run("4.5", SHELL, plugin=PLUGIN, prefix="foamy-menu-store-")
+    run = harness.Run(harness.test_host(), SHELL, plugin=PLUGIN, prefix="foamy-menu-store-")
     stores = run.base / "stores"
     stores.mkdir()
     for name, text in UNUSABLE.items():
@@ -642,7 +639,7 @@ def store_run(harness):
 
 def backend_run(harness):
     run = harness.Run(
-        "4.5",
+        harness.test_host(),
         BACKEND_SHELL,
         plugin=PLUGIN,
         prefix="foamy-menu-store-",

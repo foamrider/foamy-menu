@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the adopted launcher offscreen, with private state and stubbed commands.
 
-Runs on the Omarchy shell tests/runtime.py picks: FOAMY_HOST_45,
-OMARCHY_TEST_ROOT or the installed shell."""
+Uses the same kit host selection as tests/runtime.py."""
 
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,10 +23,6 @@ import zlib
 
 PLUGIN = Path(__file__).resolve().parents[1]
 KIT = Path(os.environ.get("FOAMY_KIT", Path.home() / "GitHub/Personal/foamy-kit"))
-# Set before the harness reads its hosts.
-if not os.environ.get("FOAMY_HOST_45"):
-    _root = os.environ.get("OMARCHY_TEST_ROOT")
-    os.environ["FOAMY_HOST_45"] = str(Path(_root) / "shell") if _root else "/usr/share/omarchy/shell"
 sys.path.insert(0, str(KIT / "preview"))
 import compare
 import harness
@@ -553,7 +548,7 @@ with open(path, "w") as f:
         }
     )
     if shots:
-        out = Path(shots) / f"{host}-{Path(theme).stem}-{width}-{language}"
+        out = Path(shots) / f"{run.host_name}-{Path(theme).stem}-{width}-{language}"
         out.mkdir(parents=True, exist_ok=True)
         run.env["FOAMY_MENU_SHOTS"] = str(out)
     try:
@@ -599,7 +594,9 @@ with open(path, "w") as f:
         run.ok = False
         result += f"; stores are not private: {private!r}"
     label = "" if native else "/no-native-helper"
-    print(f"{'PASS' if run.ok else 'FAIL'} launcher {host}/{Path(theme).stem}/{width}/{language}{label}: {result}")
+    print(
+        f"{'PASS' if run.ok else 'FAIL'} launcher {run.host_name}/{Path(theme).stem}/{width}/{language}{label}: {result}"
+    )
     if not run.ok:
         print(run.log[-12000:])
         print(f"log kept at {run.base}")
@@ -614,7 +611,7 @@ def main():
     args = parser.parse_args()
     # The stores must stay private under a normal umask, not only a strict one.
     os.umask(0o022)
-    host = stock_runtime.HOST
+    host = harness.test_host()
     # English on the wide dark layout with the default icon (its root.png is
     # README's preview.png); Norwegian on the narrow light one, with the
     # probes (their failure toasts are then checked in Norwegian) and another

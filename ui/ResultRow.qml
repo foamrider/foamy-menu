@@ -25,6 +25,17 @@ Item {
   required property bool favorite
   required property string calcResult
   required property string calcContext
+  // An Omarchy `alt:` stand-in, shown in place of the row while altHeld.
+  required property string altItemId
+  required property bool altChecked
+  required property string altTitle
+  required property string altGlyph
+  required property string altGlyphFont
+  property bool altHeld: false
+  readonly property bool showsAlt: row.altHeld && row.altItemId.length > 0
+  readonly property string shownTitle: row.showsAlt ? row.altTitle : row.title
+  readonly property string shownGlyph: row.showsAlt ? row.altGlyph : row.glyph
+  readonly property string shownGlyphFont: row.showsAlt ? row.altGlyphFont : row.glyphFont
 
   property bool selected: false
   property bool imageFailed: false
@@ -34,7 +45,7 @@ Item {
   property real zoom: 1
 
   signal hovered(int index, var item, var mouse)
-  signal clicked(int index)
+  signal clicked(int index, int modifiers)
 
   readonly property bool isSection: row.rowKind === "section"
   readonly property bool isCalculator: row.rowKind === "calculator"
@@ -131,7 +142,7 @@ Item {
         readonly property bool ownImage: row.image.length > 0 && !row.imageFailed
         readonly property string name: ownImage ? row.image : row.iconName
         anchors.fill: parent
-        visible: name.length > 0 && (row.glyph.length === 0 || ownImage)
+        visible: name.length > 0 && (row.shownGlyph.length === 0 || ownImage)
         fillMode: Image.PreserveAspectFit
         asynchronous: true
         sourceSize.width: width * Screen.devicePixelRatio
@@ -143,12 +154,12 @@ Item {
 
       Text {
         anchors.centerIn: parent
-        visible: row.glyph.length > 0 && !rowIcon.visible
+        visible: row.shownGlyph.length > 0 && !rowIcon.visible
         textFormat: Text.PlainText
-        text: row.glyph
+        text: row.shownGlyph
         color: row.selected ? row.look.accent : row.look.foreground
-        font.family: row.glyphFont || row.look.fontFamily
-        font.pixelSize: row.glyphFont === "omarchy" ? row.px(14) : row.px(17)
+        font.family: row.shownGlyphFont || row.look.fontFamily
+        font.pixelSize: row.shownGlyphFont === "omarchy" ? row.px(14) : row.px(17)
       }
     }
 
@@ -192,7 +203,7 @@ Item {
       }
 
       Text {
-        visible: row.checked
+        visible: row.showsAlt ? row.altChecked : row.checked
         anchors.verticalCenter: parent.verticalCenter
         textFormat: Text.PlainText
         text: "✓"
@@ -224,7 +235,7 @@ Item {
       Text {
         id: titleText
         textFormat: Text.PlainText
-        text: row.title
+        text: row.shownTitle
         color: row.look.foreground
         font.family: row.look.fontFamily
         font.pixelSize: Math.round(Style.font.title * row.zoom)
@@ -255,6 +266,8 @@ Item {
     onPositionChanged: function (mouse) {
       row.hovered(row.index, row, mouse)
     }
-    onClicked: row.clicked(row.index)
+    onClicked: function (mouse) {
+      row.clicked(row.index, mouse.modifiers)
+    }
   }
 }

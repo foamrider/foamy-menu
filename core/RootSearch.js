@@ -109,14 +109,17 @@ function findAppWindow(clients, keys) {
 
 function menuCandidate(tree, item, guards, deps) {
   var crumbs = deps.OmarchyMenu.breadcrumb(tree, item.id)
-  var target = item.kind === "link" ? tree.items[item.target] : null
+  var parents = deps.OmarchyMenu.ancestors(tree, item.id)
+  function disabled(id) {
+    return guards && guards.disabled && guards.disabled[id] === true
+  }
   var keywords = item.aliases.map(words).filter(function(k) { return k })
   if (item.title && item.title !== item.label) keywords.push(item.title)
   if (item.description) keywords.push(item.description)
   return {
     id: "omarchy:" + item.id,
     // A row ID survives catalog edits. Capture what its actions dispatch while this tree is current.
-    menuIdentity: JSON.stringify([item.kind, item.action, item.target, item.provider, item.parent, target && target.kind, target && target.provider]),
+    menuIdentity: deps.OmarchyMenu.menuIdentity(tree, item),
     type: "command",
     kind: item.kind === "action" ? "omarchy-action" : (item.kind === "link" ? "omarchy-link" : "omarchy-menu"),
     title: item.label,
@@ -124,14 +127,14 @@ function menuCandidate(tree, item, guards, deps) {
     keywords: keywords,
     typeLabel: item.kind === "action" && item.provider !== "apps" ? "Command" : "Menu",
     menuId: item.id,
-    menuAncestors: deps.OmarchyMenu.ancestors(tree, item.id),
+    menuAncestors: parents,
     action: item.action,
     target: item.target,
     provider: item.provider,
     glyph: item.icon,
     glyphFont: item.iconFont,
     checked: !!(item.isCurrent || (guards && guards.checked && guards.checked[item.id])),
-    disabled: !!(guards && guards.disabled && guards.disabled[item.id]),
+    disabled: !!disabled(item.id) || parents.some(disabled),
     rootSearch: { when: crumbs.length === 0 ? "always" : "searching" }
   }
 }
@@ -160,10 +163,30 @@ function builtinCandidate(def, t) {
 
 function menuCandidates(tree, guards, providerItems, deps) {
   var out = []
+  var byId = Object.create(null)
+  var standIns = deps.OmarchyMenu.altStandIns(tree)
   for (var i = 0; i < tree.order.length; i++) {
     var item = tree.items[tree.order[i]]
     if (!deps.OmarchyMenu.isVisible(tree, guards, item.id)) continue
-    out.push(menuCandidate(tree, item, guards, deps))
+    var candidate = menuCandidate(tree, item, guards, deps)
+    if (standIns[item.id]) {
+      candidate.altStandIn = true
+      // Found by a search, never listed in the root before one.
+      candidate.rootSearch = { when: "searching" }
+    }
+    byId[item.id] = candidate
+    out.push(candidate)
+  }
+  // An action row runs its `alt:` stand-in while Alt is held. The stand-in
+  // must be a listed action (its `when:` and its menus' guards pass) that is
+  // not disabled, as the stock MenuModel.altVariant requires; a disabled row
+  // runs nothing, so it gets none. The row carries the stand-in's own id and
+  // identity: what it runs, and what asks first, is the stand-in.
+  for (var a = 0; a < out.length; a++) {
+    var base = tree.items[out[a].menuId]
+    var variant = base.kind === "action" && base.alt && !out[a].disabled ? byId[base.alt] : null
+    if (!variant || variant.kind !== "omarchy-action" || variant.disabled) continue
+    out[a].alt = { id: variant.id, menuIdentity: variant.menuIdentity, title: variant.title, glyph: variant.glyph, glyphFont: variant.glyphFont, checked: variant.checked }
   }
   var extra = providerItems || {}
   for (var menuId in extra) {
@@ -182,6 +205,7 @@ function menuCandidates(tree, guards, providerItems, deps) {
 function decorate(candidate, ctx, deps) {
   var out = {}
   for (var k in candidate) out[k] = candidate[k]
+  if (out.alt && !isEnabled(out.alt, ctx)) delete out.alt
   var settings = (ctx.commands && ctx.commands[candidate.id]) || {}
   var visits = (ctx.frecency && ctx.frecency[candidate.id]) || null
   out.alias = settings.alias ? String(settings.alias).toLowerCase() : ""
@@ -376,6 +400,8 @@ function submenuSections(candidates, menuId, query, ctx, deps) {
     var above = c.menuAncestors
     if (!above || !isEnabled(c, ctx)) continue
     if (q ? above.indexOf(menuId) < 0 : above[0] !== menuId) continue
+    // An Alt stand-in shows in place of its row, never beside it.
+    if (!q && c.altStandIn) continue
     inside.push(decorate(c, ctx, deps))
   }
   if (!q) return inside.length ? [{ id: "menu", title: "", rows: inside.map(function(c) { c.subtitle = ""; return { candidate: c, record: null } }) }] : []
@@ -663,6 +689,8 @@ function reorderFavorites(commands, id, action) {
 var CONFIRMATIONS = {
   "omarchy:system.shutdown": { title: "Shut Down", message: "Are you sure you want to shut down?", primary: "Shut Down" },
   "omarchy:system.reboot": { title: "Restart", message: "Are you sure you want to restart?", primary: "Restart" },
+  // Omarchy 4.6's Alt stand-in for Reboot; Alt+Enter on Reboot asks this.
+  "omarchy:system.firmware": { title: "Restart to Firmware Setup", message: "Are you sure you want to restart into the firmware setup?", primary: "Restart" },
   "omarchy:system.logout": { title: "Log Out", message: "Are you sure you want to log out?", primary: "Log Out" }
 }
 
@@ -733,6 +761,7 @@ if (typeof module !== "undefined") {
     historyCandidate: historyCandidate,
     historySections: historySections,
     decorate: decorate,
+    isEnabled: isEnabled,
     rootSections: rootSections,
     submenuSections: submenuSections,
     appGridSections: appGridSections,

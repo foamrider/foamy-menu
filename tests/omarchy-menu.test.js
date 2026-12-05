@@ -136,3 +136,13 @@ test("items named after Object.prototype keys build a normal tree", () => {
   assert.equal(guards.checked.constructor, undefined)
   assert.equal(guards.checked.tools, true)
 })
+
+// Omarchy 4.6 gave Reboot its stand-in; an older install skips this.
+const shippedAlt = fs.existsSync(shipped) && /"system\.reboot":\s*\{[^\n]*"alt":/.test(fs.readFileSync(shipped, "utf8"))
+test("the installed 4.6 menu's Alt stand-in for Reboot asks before it restarts", { skip: !shippedAlt }, () => {
+  const tree = M.buildTree(M.parse(fs.readFileSync(shipped, "utf8")).items, [])
+  const alt = tree.items["system.reboot"].alt
+  assert.equal(tree.items[alt].kind, "action")
+  assert.ok(M.altStandIns(tree)[alt])
+  assert.ok(RootSearch.confirmationFor("omarchy:" + alt, "open"), alt)
+})
