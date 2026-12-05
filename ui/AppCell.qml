@@ -20,6 +20,9 @@ Item {
   required property string image
   required property string cover
   required property string fallbackIcon
+  required property string steamCoverPath
+  required property string steamIconPath
+  property SteamArtwork artworkReader
 
   property bool selected: false
   property var look: null
@@ -42,10 +45,22 @@ Item {
   // The item's own icon, unless it fails to load; then the scope's icon.
   property bool imageFailed: false
   onImageChanged: cell.imageFailed = false
-  readonly property string iconSource: cell.image && !cell.imageFailed ? (Scopes.imageUrl(cell.image) || cell.iconUrl(cell.image)) : cell.iconUrl(cell.iconName || cell.fallbackIcon)
+  onSteamIconPathChanged: cell.imageFailed = false
+  SteamThumbnail {
+    id: steamCover
+    worker: cell.artworkReader
+    path: cell.covers && cell.visible ? cell.steamCoverPath : ""
+  }
+  SteamThumbnail {
+    id: steamIcon
+    worker: cell.artworkReader
+    path: cell.visible && (!steamCover.path || (steamCover.finished && !cell.hasCover)) ? cell.steamIconPath : ""
+  }
+  readonly property string ownIcon: cell.imageFailed ? "" : steamIcon.url || (cell.image ? Scopes.imageUrl(cell.image) || cell.iconUrl(cell.image) : "")
+  readonly property string iconSource: cell.ownIcon || cell.iconUrl(cell.iconName || cell.fallbackIcon)
   // Cover art is cropped to the cell; without one (or when it fails to
   // load), the icon sits on the tile.
-  readonly property bool hasCover: cell.cover.length > 0 && coverImage.status !== Image.Error && (coverImage.status !== Image.Ready || (coverImage.implicitWidth > 0 && coverImage.implicitHeight > 0))
+  readonly property bool hasCover: (steamCover.url.length > 0 || cell.cover.length > 0) && coverImage.status !== Image.Error && (coverImage.status !== Image.Ready || (coverImage.implicitWidth > 0 && coverImage.implicitHeight > 0))
   readonly property int coverStatus: coverImage.status
 
   Image {
@@ -61,7 +76,7 @@ Item {
     asynchronous: true
     smooth: true
     mipmap: true
-    onStatusChanged: if (status === Image.Error && cell.image)
+    onStatusChanged: if (status === Image.Error && cell.ownIcon)
       cell.imageFailed = true
   }
 
@@ -113,7 +128,7 @@ Item {
         asynchronous: true
         smooth: true
         mipmap: true
-        onStatusChanged: if (status === Image.Error && cell.image)
+        onStatusChanged: if (status === Image.Error && cell.ownIcon)
           cell.imageFailed = true
       }
 
@@ -128,7 +143,7 @@ Item {
         anchors.centerIn: parent
         width: coverImage.implicitWidth * coverImage.coverScale
         height: coverImage.implicitHeight * coverImage.coverScale
-        source: cell.covers && coverBox.width > 0 && coverBox.height > 0 ? Scopes.imageUrl(cell.cover) : ""
+        source: cell.covers && coverBox.width > 0 && coverBox.height > 0 ? (steamCover.url || Scopes.imageUrl(cell.cover)) : ""
         sourceSize.width: Math.max(1, Math.ceil(coverBox.width * 2))
         sourceSize.height: Math.max(1, Math.ceil(coverBox.height * 2))
         asynchronous: true

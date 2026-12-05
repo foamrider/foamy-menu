@@ -44,6 +44,11 @@ OverlayWindow {
     onTriggered: window.loadingVisible = window.busy
   }
 
+  SteamArtwork {
+    id: steamReader
+    enabled: window.shown
+  }
+
   signal dismissRequested
 
   WlrLayershell.namespace: "foamy-menu"
@@ -372,6 +377,8 @@ OverlayWindow {
       glyph: String(c.glyph || ""),
       glyphFont: String(c.glyphFont || ""),
       iconName: String(c.iconName || ""),
+      steamIconPath: String(c.steamIconPath || ""),
+      steamCoverPath: String(c.steamCoverPath || ""),
       image: String(c.image || ""),
       cover: String(c.cover || ""),
       fallbackIcon: String(c.fallbackIcon || ""),
@@ -1568,9 +1575,16 @@ OverlayWindow {
 
         delegate: ResultRow {
           Component.onCompleted: selected = index === window.selectedIndex
-          ListView.onReused: selected = index === window.selectedIndex
-          ListView.onPooled: selected = false
+          ListView.onReused: {
+            pooled = false
+            selected = index === window.selectedIndex
+          }
+          ListView.onPooled: {
+            pooled = true
+            selected = false
+          }
           look: window.look
+          artworkReader: steamReader
           appLibrary: window.appLibrary
           zoom: window.zoom
           onHovered: function (i, item, mouse) {
@@ -1607,6 +1621,7 @@ OverlayWindow {
           height: grid.cellHeight
           selected: index === window.selectedIndex
           look: window.look
+          artworkReader: steamReader
           appLibrary: window.appLibrary
           zoom: window.zoom
           covers: window.coverGrid

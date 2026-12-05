@@ -15,6 +15,9 @@ Item {
   required property string glyphFont
   required property string iconName
   // A scope item's own icon (a file or an icon name) shows instead of the glyph.
+  required property string steamIconPath
+  property bool pooled: false
+  property SteamArtwork artworkReader
   required property string image
   required property string typeLabel
   // A setting's value sits where other rows show their type, and reads as one.
@@ -40,6 +43,7 @@ Item {
   property bool selected: false
   property bool imageFailed: false
   onImageChanged: row.imageFailed = false
+  onSteamIconPathChanged: row.imageFailed = false
   property var look: null
   property var appLibrary: null
   property real zoom: 1
@@ -137,17 +141,22 @@ Item {
       anchors.leftMargin: row.px(12)
       anchors.verticalCenter: parent.verticalCenter
 
+      SteamThumbnail {
+        id: steamIcon
+        worker: row.artworkReader
+        path: !row.pooled && row.visible ? row.steamIconPath : ""
+      }
       Image {
         id: rowIcon
-        readonly property bool ownImage: row.image.length > 0 && !row.imageFailed
+        readonly property bool ownImage: !row.imageFailed && (row.image.length > 0 || steamIcon.url.length > 0)
         readonly property string name: ownImage ? row.image : row.iconName
         anchors.fill: parent
-        visible: name.length > 0 && (row.shownGlyph.length === 0 || ownImage)
+        visible: (ownImage || name.length > 0) && (row.shownGlyph.length === 0 || ownImage)
         fillMode: Image.PreserveAspectFit
         asynchronous: true
         sourceSize.width: width * Screen.devicePixelRatio
         sourceSize.height: height * Screen.devicePixelRatio
-        source: !visible ? "" : (Scopes.imageUrl(name) || (row.appLibrary ? row.appLibrary.iconSource(name) : Quickshell.iconPath(name, "application-x-executable")))
+        source: !visible ? "" : (ownImage && steamIcon.url ? steamIcon.url : (Scopes.imageUrl(name) || (row.appLibrary ? row.appLibrary.iconSource(name) : Quickshell.iconPath(name, "application-x-executable"))))
         onStatusChanged: if (status === Image.Error && ownImage)
           row.imageFailed = true
       }
