@@ -270,10 +270,10 @@ const submenuIds = (candidates, menuId, query) => RootSearch.submenuSections(can
 const rootIds = (candidates, query) => RootSearch.rootSections(candidates, query, { commands: {}, frecency: {}, nowMs: Date.now() }, deps).flatMap(s => s.rows.map(r => r.candidate.id))
 
 test("Omarchy 4.6 alt: Reboot carries Reboot to BIOS, which its menu lists only in a search", () => {
-  const candidates = RootSearch.menuCandidates(altTree(), { when: { "system.firmware": true } }, {}, deps)
+  const candidates = RootSearch.menuCandidates(altTree(), { when: { "system.firmware": true }, checked: { "system.firmware": true } }, {}, deps)
   const reboot = candidates.find(c => c.id === "omarchy:system.reboot")
   const firmware = candidates.find(c => c.id === "omarchy:system.firmware")
-  assert.deepEqual(reboot.alt, { id: firmware.id, menuIdentity: firmware.menuIdentity, title: "Reboot to BIOS", glyph: "󰘚", glyphFont: "" })
+  assert.deepEqual(reboot.alt, { id: firmware.id, menuIdentity: firmware.menuIdentity, title: "Reboot to BIOS", glyph: "󰘚", glyphFont: "", checked: true })
   assert.equal(firmware.alt, undefined)
   assert.deepEqual(submenuIds(candidates, "system", ""), ["omarchy:system.reboot", "omarchy:system.shutdown"])
   assert.ok(submenuIds(candidates, "system", "bios").includes(firmware.id))

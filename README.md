@@ -438,11 +438,15 @@ application library. The runtime tests check these against the installed host.
 Menu entries' `when`, `checked` and `disabled` conditions run as one batch
 that the stock menu's `MenuModel.js` builds; if that file is missing or
 fails, Foamy builds an equivalent batch itself, so the conditions keep
-working.
+working. A menu or translation reload keeps the last results for unchanged
+conditions. A guarded action whose command or ancestry changes waits for a
+successful refresh.
 
 On Omarchy 4.6, hold Alt on a menu row to show its configured alternate
-action. Alt+Enter or Alt+click runs that action. Reboot offers firmware
-setup on supported machines and asks for confirmation before restarting.
+action and its checkmark. Alt+Enter, Alt+click and Alt+Ctrl+1 through
+Alt+Ctrl+9 run the alternate action. **Run** in the Actions panel opens the
+base action. Reboot offers firmware setup on supported machines and asks for
+confirmation before restarting.
 
 ## Side-by-side Omacast
 

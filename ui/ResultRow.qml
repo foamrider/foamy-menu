@@ -27,6 +27,7 @@ Item {
   required property string calcContext
   // An Omarchy `alt:` stand-in, shown in place of the row while altHeld.
   required property string altItemId
+  required property bool altChecked
   required property string altTitle
   required property string altGlyph
   required property string altGlyphFont
@@ -202,7 +203,7 @@ Item {
       }
 
       Text {
-        visible: row.checked
+        visible: row.showsAlt ? row.altChecked : row.checked
         anchors.verticalCenter: parent.verticalCenter
         textFormat: Text.PlainText
         text: "✓"

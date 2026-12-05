@@ -189,6 +189,7 @@ function isVisible(tree, guards, id) {
   var current = id
   while (current && current !== "root" && tree.items[current] && !seen[current]) {
     seen[current] = true
+    if (guards && guards.pending && guards.pending[current]) return false
     var visible = guards && guards.when && guards.when[current]
     if (visible === false || (tree.items[current].when && visible !== true)) return false
     // Until the batch answers, a disabled guard cannot authorize a row or its children.
@@ -246,6 +247,40 @@ function parseGuardOutput(text) {
     bucket[m[1]] = m[3] === "1"
   }
   return out
+}
+
+function menuIdentity(tree, item) {
+  var target = item.kind === "link" ? tree.items[item.target] : null
+  return JSON.stringify([item.kind, item.action, item.target, item.provider, item.parent, target && target.kind, target && target.provider])
+}
+
+// A label or catalog reload can reuse each unchanged condition's last answer.
+// A replacement under a guarded parent must wait for its own refresh even if
+// its siblings can still use that parent's answer.
+function retainGuards(previous, tree, guards) {
+  var kept = parseGuardOutput("")
+  kept.pending = Object.create(null)
+  var changed = Object.create(null)
+  for (var id of tree.order) {
+    var item = tree.items[id]
+    var old = previous.items[id]
+    changed[id] = !old || menuIdentity(previous, old) !== menuIdentity(tree, item)
+      || !!previous.items[item.parent] !== !!tree.items[item.parent]
+  }
+  for (var row of tree.order) {
+    var parents = ancestors(tree, row)
+    var replaced = changed[row] || parents.some(function(parent) { return changed[parent] })
+    if ((replaced || guards.pending && guards.pending[row]) && parents.some(function(parent) {
+      return tree.items[parent].when || tree.items[parent].disabled
+    })) kept.pending[row] = true
+    if (replaced) continue
+    for (var field of ["when", "checked", "disabled"]) {
+      var condition = tree.items[row][field]
+      if (condition && condition === previous.items[row][field] && typeof guards[field][row] === "boolean")
+        kept[field][row] = guards[field][row]
+    }
+  }
+  return kept
 }
 
 function shellQuote(value) {
@@ -332,6 +367,8 @@ if (typeof module !== "undefined") {
     altStandIns: altStandIns,
     guardScript: guardScript,
     parseGuardOutput: parseGuardOutput,
+    menuIdentity: menuIdentity,
+    retainGuards: retainGuards,
     shellQuote: shellQuote,
     PROVIDERS: PROVIDERS,
     ancestors: ancestors,

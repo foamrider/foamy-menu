@@ -1529,6 +1529,7 @@ ShellRoot {
           "alttest.variant": {
             icon: "v",
             label: "Alt Variant",
+            checked: "true",
             action: append("variant")
           },
           "alttest.guarded": {
@@ -1569,11 +1570,15 @@ ShellRoot {
         test.openMenuRow("alttest", "omarchy:alttest.base")
         test.check(test.rowTitle("omarchy:alttest.base") === "Alt Base" && test.rowItem("omarchy:alttest.variant") === null && test.rowItem("omarchy:alttest.disabled") === null && test.rowTitle("omarchy:alttest.blocked") === "Blocked Base", "a submenu lists each row once, without its Alt stand-in")
         ev.keyPress(Qt.Key_Alt, Qt.AltModifier, -1)
+        test.check(test.shows("✓"), "Alt shows the checked stand-in")
         test.check(view.altHeld && test.rowTitle("omarchy:alttest.base") === "Alt Variant" && test.shows("Alt Variant") && !test.shows("Alt Base") && test.rowItem("omarchy:alttest.base").shownGlyph === "v", "holding Alt shows the stand-in's label and icon in place of the row")
         test.check(test.rowTitle("omarchy:alttest.guarded") === "Guarded Base" && test.rowTitle("omarchy:alttest.blocked") === "Blocked Base", "a stand-in whose when: fails, or which is disabled, leaves its row as it is")
         test.capture("alt-held", function () {
           ev.keyRelease(Qt.Key_Alt, Qt.NoModifier, -1)
           test.check(!view.altHeld && test.rowTitle("omarchy:alttest.base") === "Alt Base" && test.shows("Alt Base"), "releasing Alt shows the row again")
+          ev.keyPress(Qt.Key_Alt, Qt.AltModifier, -1)
+          ev.keyRelease(Qt.Key_F13, Qt.NoModifier, -1)
+          test.check(!view.altHeld && !test.shows("✓"), "a remapped release without Alt restores the unchecked base")
           ev.keyPress(Qt.Key_Alt, Qt.AltModifier, -1)
           view.cardItem.forceActiveFocus()
           test.check(!view.altHeld && test.rowTitle("omarchy:alttest.base") === "Alt Base", "losing keyboard focus drops a held Alt, whose release would not arrive")
@@ -1658,6 +1663,14 @@ ShellRoot {
         test.check(view.actionPanelOpen, "Actions opens for Reboot")
         ev.keyClick(Qt.Key_Return, Qt.AltModifier, -1)
         test.check(!!view.alert && view.alert.payload.id === "omarchy:system.reboot", "Run in Actions confirms the displayed base command even with Alt held")
+        ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+        test.openMenuRow("system", "omarchy:system.reboot")
+        var shortcut = 1
+        while (shortcut <= 9 && view.nthItem(shortcut) !== view.selectedIndex)
+          shortcut++
+        test.check(shortcut <= 9, "Reboot has a numbered list shortcut")
+        ev.keyClick(Qt.Key_0 + shortcut, Qt.AltModifier | Qt.ControlModifier, -1)
+        test.check(!!view.alert && view.alert.payload.id === "omarchy:system.firmware", "Alt+Ctrl+number confirms the displayed firmware restart")
         ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
         var firmware = backend.candidatesById["omarchy:system.firmware"].title
         var reboot = backend.candidatesById["omarchy:system.reboot"].title

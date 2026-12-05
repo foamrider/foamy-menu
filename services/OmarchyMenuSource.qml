@@ -139,8 +139,7 @@ Item {
         kept[id] = source.providerItems[id]
     }
     source.providerItems = kept
-    // A reused id can have a new condition or parent. Only this tree can grant it.
-    source.guards = OmarchyMenu.parseGuardOutput("")
+    source.guards = OmarchyMenu.retainGuards(source.tree, tree, source.guards)
     source.tree = tree
     source.revision++
     source.refresh()

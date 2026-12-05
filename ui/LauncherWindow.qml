@@ -383,6 +383,7 @@ OverlayWindow {
       favorite: typeof c.favoriteOrder === "number",
       altItemId: c.alt ? String(c.alt.id) : "",
       altShownMenuIdentity: c.alt ? String(c.alt.menuIdentity || "") : "",
+      altChecked: !!(c.alt && c.alt.checked),
       altTitle: c.alt ? String(c.alt.title || "") : "",
       altGlyph: c.alt ? String(c.alt.glyph || "") : "",
       altGlyphFont: c.alt ? String(c.alt.glyphFont || "") : "",
@@ -997,9 +998,9 @@ OverlayWindow {
     return true
   }
 
-  // Alt's own release; a key pressed after it also says Alt is up.
+  // Remapped modifier keys can release Alt under a different key code.
   function handleKeyRelease(event) {
-    if (event.key === Qt.Key_Alt)
+    if (event.key === Qt.Key_Alt || !(event.modifiers & Qt.AltModifier))
       window.altHeld = false
   }
 
@@ -1218,7 +1219,7 @@ OverlayWindow {
       if (ctrl && key >= Qt.Key_1 && key <= Qt.Key_9) {
         const target = window.nthItem(key - Qt.Key_0)
         if (target >= 0)
-          window.perform("open", target)
+          window.perform("open", target, alt)
         return true
       }
     }

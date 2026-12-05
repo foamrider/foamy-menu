@@ -113,14 +113,13 @@ function menuCandidate(tree, item, guards, deps) {
   function disabled(id) {
     return guards && guards.disabled && guards.disabled[id] === true
   }
-  var target = item.kind === "link" ? tree.items[item.target] : null
   var keywords = item.aliases.map(words).filter(function(k) { return k })
   if (item.title && item.title !== item.label) keywords.push(item.title)
   if (item.description) keywords.push(item.description)
   return {
     id: "omarchy:" + item.id,
     // A row ID survives catalog edits. Capture what its actions dispatch while this tree is current.
-    menuIdentity: JSON.stringify([item.kind, item.action, item.target, item.provider, item.parent, target && target.kind, target && target.provider]),
+    menuIdentity: deps.OmarchyMenu.menuIdentity(tree, item),
     type: "command",
     kind: item.kind === "action" ? "omarchy-action" : (item.kind === "link" ? "omarchy-link" : "omarchy-menu"),
     title: item.label,
@@ -187,7 +186,7 @@ function menuCandidates(tree, guards, providerItems, deps) {
     var base = tree.items[out[a].menuId]
     var variant = base.kind === "action" && base.alt && !out[a].disabled ? byId[base.alt] : null
     if (!variant || variant.kind !== "omarchy-action" || variant.disabled) continue
-    out[a].alt = { id: variant.id, menuIdentity: variant.menuIdentity, title: variant.title, glyph: variant.glyph, glyphFont: variant.glyphFont }
+    out[a].alt = { id: variant.id, menuIdentity: variant.menuIdentity, title: variant.title, glyph: variant.glyph, glyphFont: variant.glyphFont, checked: variant.checked }
   }
   var extra = providerItems || {}
   for (var menuId in extra) {
