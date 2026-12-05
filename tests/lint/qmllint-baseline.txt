@@ -244,53 +244,6 @@ ui/LauncherWindow.qml: missing-property: Member "selectedIndex" not found on typ
 ui/LauncherWindow.qml: missing-property: Member "selectedText" not found on type "QObject" | accent: Commons.Color.menu.selectedText,
 ui/LauncherWindow.qml: missing-property: Member "text" not found on type "QObject" | foreground: Commons.Color.menu.text,
 ui/LauncherWindow.qml: missing-property: Member "title" not found on type "QObject" | font.pixelSize: Math.round(Style.font.title * window.zoom)
-ui/LauncherWindow.qml: unqualified: Unqualified access | Component.onCompleted: selected = index === window.selectedIndex
-ui/LauncherWindow.qml: unqualified: Unqualified access | ListView.onReused: selected = index === window.selectedIndex
-ui/LauncherWindow.qml: unqualified: Unqualified access | actions: (window.toast ? window.toast.actions : []).map(function (a) {
-ui/LauncherWindow.qml: unqualified: Unqualified access | actions: (window.toast ? window.toast.actions : []).map(function (a) {
-ui/LauncherWindow.qml: unqualified: Unqualified access | actions: window.actions
-ui/LauncherWindow.qml: unqualified: Unqualified access | appLibrary: window.appLibrary
-ui/LauncherWindow.qml: unqualified: Unqualified access | appLibrary: window.appLibrary
-ui/LauncherWindow.qml: unqualified: Unqualified access | covers: window.coverGrid
-ui/LauncherWindow.qml: unqualified: Unqualified access | height: grid.cellHeight
-ui/LauncherWindow.qml: unqualified: Unqualified access | icon: f.id === window.rootFilter ? "✓" : " "
-ui/LauncherWindow.qml: unqualified: Unqualified access | if (!window.actionPanelOpen && pointerGate.moved(item, mouse))
-ui/LauncherWindow.qml: unqualified: Unqualified access | if (!window.actionPanelOpen && pointerGate.moved(item, mouse))
-ui/LauncherWindow.qml: unqualified: Unqualified access | if (!window.actionPanelOpen && pointerGate.moved(item, mouse))
-ui/LauncherWindow.qml: unqualified: Unqualified access | if (!window.actionPanelOpen && pointerGate.moved(item, mouse))
-ui/LauncherWindow.qml: unqualified: Unqualified access | look: window.look
-ui/LauncherWindow.qml: unqualified: Unqualified access | look: window.look
-ui/LauncherWindow.qml: unqualified: Unqualified access | look: window.look
-ui/LauncherWindow.qml: unqualified: Unqualified access | look: window.look
-ui/LauncherWindow.qml: unqualified: Unqualified access | look: window.look
-ui/LauncherWindow.qml: unqualified: Unqualified access | look: window.look
-ui/LauncherWindow.qml: unqualified: Unqualified access | look: window.look
-ui/LauncherWindow.qml: unqualified: Unqualified access | onCancelled: window.alert = null
-ui/LauncherWindow.qml: unqualified: Unqualified access | onConfirmed: window.confirmAlert()
-ui/LauncherWindow.qml: unqualified: Unqualified access | placeholder: window.t("Filter…")
-ui/LauncherWindow.qml: unqualified: Unqualified access | placeholder: window.t("Search toast actions…")
-ui/LauncherWindow.qml: unqualified: Unqualified access | rows: window.aboutRows
-ui/LauncherWindow.qml: unqualified: Unqualified access | selected: index === window.selectedIndex
-ui/LauncherWindow.qml: unqualified: Unqualified access | spec: window.alert ? window.alert.spec : null
-ui/LauncherWindow.qml: unqualified: Unqualified access | spec: window.alert ? window.alert.spec : null
-ui/LauncherWindow.qml: unqualified: Unqualified access | title: window.selectedRow ? window.selectedRow.title : ""
-ui/LauncherWindow.qml: unqualified: Unqualified access | title: window.selectedRow ? window.selectedRow.title : ""
-ui/LauncherWindow.qml: unqualified: Unqualified access | title: window.t(f.title),
-ui/LauncherWindow.qml: unqualified: Unqualified access | width: grid.cellWidth
-ui/LauncherWindow.qml: unqualified: Unqualified access | window.perform("open", i)
-ui/LauncherWindow.qml: unqualified: Unqualified access | window.perform("open", i)
-ui/LauncherWindow.qml: unqualified: Unqualified access | window.perform(actionId)
-ui/LauncherWindow.qml: unqualified: Unqualified access | window.runToastAction(id)
-ui/LauncherWindow.qml: unqualified: Unqualified access | window.select(i, true)
-ui/LauncherWindow.qml: unqualified: Unqualified access | window.select(i, true)
-ui/LauncherWindow.qml: unqualified: Unqualified access | window.setRootFilter(id)
-ui/LauncherWindow.qml: unqualified: Unqualified access | zoom: window.zoom
-ui/LauncherWindow.qml: unqualified: Unqualified access | zoom: window.zoom
-ui/LauncherWindow.qml: unqualified: Unqualified access | zoom: window.zoom
-ui/LauncherWindow.qml: unqualified: Unqualified access | zoom: window.zoom
-ui/LauncherWindow.qml: unqualified: Unqualified access | zoom: window.zoom
-ui/LauncherWindow.qml: unqualified: Unqualified access | zoom: window.zoom
-ui/LauncherWindow.qml: unqualified: Unqualified access | zoom: window.zoom
 ui/ResultRow.qml: missing-property: Member "body" not found on type "QObject" | font.pixelSize: Math.round((row.isSetting ? Style.font.body : Style.font.bodySmall) * row.zoom)
 ui/ResultRow.qml: missing-property: Member "body" not found on type "QObject" | font.pixelSize: Math.round(Style.font.body * row.zoom)
 ui/ResultRow.qml: missing-property: Member "body" not found on type "QObject" | font.pixelSize: Math.round(Style.font.body * row.zoom)

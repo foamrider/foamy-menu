@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import Quickshell
 import Quickshell.Wayland
@@ -89,6 +91,11 @@ OverlayWindow {
   property var actions: []
   property var toast: null
   property int historyIndex: -1
+  // Alt is held: a row with an Omarchy `alt:` stand-in shows and runs it.
+  // The keys set it (handleKey, handleKeyRelease), and so does a click's own
+  // modifiers. It drops when keyCatcher loses keyboard focus (hiding the
+  // launcher does too), where the release would never arrive.
+  property bool altHeld: false
 
   // Ctrl+P root filter (RootSearch.FILTERS), Ctrl+T toast actions,
   // Ctrl+Shift+K About panel and the confirm alert.
@@ -374,6 +381,11 @@ OverlayWindow {
       checked: !!c.checked,
       disabled: !!c.disabled,
       favorite: typeof c.favoriteOrder === "number",
+      altItemId: c.alt ? String(c.alt.id) : "",
+      altShownMenuIdentity: c.alt ? String(c.alt.menuIdentity || "") : "",
+      altTitle: c.alt ? String(c.alt.title || "") : "",
+      altGlyph: c.alt ? String(c.alt.glyph || "") : "",
+      altGlyphFont: c.alt ? String(c.alt.glyphFont || "") : "",
       calcResult: String(c.calcResult || ""),
       calcContext: c.calcContext ? window.t(c.calcContext, c.calcContextValues) : ""
     }
@@ -481,10 +493,14 @@ OverlayWindow {
     if (!row)
       return
     window.actionPanelOpen = false
+    // With Alt held the row shows its stand-in, so opening it runs the
+    // stand-in under its own id: that id picks the confirmation, and its
+    // identity is checked as any row's is.
+    const alt = actionId === "open" && window.altHeld && row.altItemId !== ""
     window.request({
-      id: row.itemId,
+      id: alt ? row.altItemId : row.itemId,
       action: actionId,
-      shownMenuIdentity: row.shownMenuIdentity,
+      shownMenuIdentity: alt ? row.altShownMenuIdentity : row.shownMenuIdentity,
       query: window.query
     })
   }
@@ -977,11 +993,18 @@ OverlayWindow {
     return true
   }
 
+  // Alt's own release; a key pressed after it also says Alt is up.
+  function handleKeyRelease(event) {
+    if (event.key === Qt.Key_Alt)
+      window.altHeld = false
+  }
+
   function handleKey(event) {
     var ctrl = (event.modifiers & Qt.ControlModifier) !== 0
     var shift = (event.modifiers & Qt.ShiftModifier) !== 0
     var alt = (event.modifiers & Qt.AltModifier) !== 0
     var key = event.key
+    window.altHeld = key === Qt.Key_Alt || alt
     var enter = key === Qt.Key_Return || key === Qt.Key_Enter
 
     if (window.alert) {
@@ -1262,6 +1285,11 @@ OverlayWindow {
         if (window.handleKey(event))
           event.accepted = true
       }
+      Keys.onReleased: function (event) {
+        window.handleKeyRelease(event)
+      }
+      onActiveFocusChanged: if (!activeFocus)
+        window.altHeld = false
     }
 
     Item {
@@ -1544,7 +1572,10 @@ OverlayWindow {
             if (!window.actionPanelOpen && pointerGate.moved(item, mouse))
               window.select(i, true)
           }
-          onClicked: function (i) {
+          altHeld: window.altHeld
+          // The click's own Alt decides, as in the stock menu.
+          onClicked: function (i, modifiers) {
+            window.altHeld = (modifiers & Qt.AltModifier) !== 0
             window.perform("open", i)
           }
         }

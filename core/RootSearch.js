@@ -160,10 +160,30 @@ function builtinCandidate(def, t) {
 
 function menuCandidates(tree, guards, providerItems, deps) {
   var out = []
+  var byId = Object.create(null)
+  var standIns = deps.OmarchyMenu.altStandIns(tree)
   for (var i = 0; i < tree.order.length; i++) {
     var item = tree.items[tree.order[i]]
     if (!deps.OmarchyMenu.isVisible(tree, guards, item.id)) continue
-    out.push(menuCandidate(tree, item, guards, deps))
+    var candidate = menuCandidate(tree, item, guards, deps)
+    if (standIns[item.id]) {
+      candidate.altStandIn = true
+      // Found by a search, never listed in the root before one.
+      candidate.rootSearch = { when: "searching" }
+    }
+    byId[item.id] = candidate
+    out.push(candidate)
+  }
+  // An action row runs its `alt:` stand-in while Alt is held. The stand-in
+  // must be a listed action (its `when:` and its menus' guards pass) that is
+  // not disabled, as the stock MenuModel.altVariant requires; a disabled row
+  // runs nothing, so it gets none. The row carries the stand-in's own id and
+  // identity: what it runs, and what asks first, is the stand-in.
+  for (var a = 0; a < out.length; a++) {
+    var base = tree.items[out[a].menuId]
+    var variant = base.kind === "action" && base.alt && !out[a].disabled ? byId[base.alt] : null
+    if (!variant || variant.kind !== "omarchy-action" || variant.disabled) continue
+    out[a].alt = { id: variant.id, menuIdentity: variant.menuIdentity, title: variant.title, glyph: variant.glyph, glyphFont: variant.glyphFont }
   }
   var extra = providerItems || {}
   for (var menuId in extra) {
@@ -376,6 +396,8 @@ function submenuSections(candidates, menuId, query, ctx, deps) {
     var above = c.menuAncestors
     if (!above || !isEnabled(c, ctx)) continue
     if (q ? above.indexOf(menuId) < 0 : above[0] !== menuId) continue
+    // An Alt stand-in shows in place of its row, never beside it.
+    if (!q && c.altStandIn) continue
     inside.push(decorate(c, ctx, deps))
   }
   if (!q) return inside.length ? [{ id: "menu", title: "", rows: inside.map(function(c) { c.subtitle = ""; return { candidate: c, record: null } }) }] : []
@@ -663,6 +685,8 @@ function reorderFavorites(commands, id, action) {
 var CONFIRMATIONS = {
   "omarchy:system.shutdown": { title: "Shut Down", message: "Are you sure you want to shut down?", primary: "Shut Down" },
   "omarchy:system.reboot": { title: "Restart", message: "Are you sure you want to restart?", primary: "Restart" },
+  // Omarchy 4.6's Alt stand-in for Reboot; Alt+Enter on Reboot asks this.
+  "omarchy:system.firmware": { title: "Restart to Firmware Setup", message: "Are you sure you want to restart into the firmware setup?", primary: "Restart" },
   "omarchy:system.logout": { title: "Log Out", message: "Are you sure you want to log out?", primary: "Log Out" }
 }
 

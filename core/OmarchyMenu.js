@@ -51,7 +51,9 @@ function normalizeItem(id, raw) {
     aliases: aliases,
     when: String(raw.when || ""),
     checked: String(raw.checked || ""),
-    disabled: String(raw.disabled || "")
+    disabled: String(raw.disabled || ""),
+    // Omarchy 4.6: the id of an action that stands in for this row while Alt is held.
+    alt: String(raw.alt || "")
   }
 }
 
@@ -193,6 +195,21 @@ function isVisible(tree, guards, id) {
   return true
 }
 
+// Omarchy 4.6 `alt:` stand-ins (Reboot's is Reboot to BIOS), as the stock
+// MenuModel.altVariantIds finds them: an action some entry's `alt:` names.
+// A stand-in stays searchable but is left out of an unfiltered list, where
+// it would repeat the row it replaces. A reference to a submenu or a missing
+// id hides nothing.
+function altStandIns(tree) {
+  var ids = Object.create(null)
+  for (var i = 0; i < tree.order.length; i++) {
+    var entry = tree.items[tree.order[i]]
+    var variant = entry && entry.alt ? tree.items[entry.alt] : null
+    if (variant && variant.kind === "action") ids[variant.id] = true
+  }
+  return ids
+}
+
 var GUARD_GROUPS = 8
 
 function guardLine(id, tag, expression) {
@@ -309,6 +326,7 @@ if (typeof module !== "undefined") {
     breadcrumb: breadcrumb,
     depth: depth,
     isVisible: isVisible,
+    altStandIns: altStandIns,
     guardScript: guardScript,
     parseGuardOutput: parseGuardOutput,
     shellQuote: shellQuote,

@@ -233,3 +233,88 @@ test("every provider lists its values with the current one, and set receives the
     assert.deepEqual(OmarchyMenu.providerItems("menu", provider, ""), [], provider + ": no output, no rows")
   }
 })
+
+// Omarchy 4.6's `alt:` stand-ins, with the rows as 4.6 ships them: Alt turns
+// Reboot into Reboot to BIOS. The stand-in's `when:` is set by each test.
+const v46System = {
+  system: { icon: "s", label: "System" },
+  "system.reboot": { icon: "󰜉", label: "Reboot", alt: "system.firmware", action: "omarchy-system reboot" },
+  "system.firmware": { icon: "󰘚", label: "Reboot to BIOS", description: "Restart into the UEFI firmware setup", when: "[[ -d /sys/firmware/efi ]]", action: "omarchy-system firmware" },
+  "system.shutdown": { icon: "p", label: "Shutdown", action: "omarchy-system shutdown" }
+}
+const altTree = (extra = {}) => OmarchyMenu.buildTree(OmarchyMenu.parse(JSON.stringify(Object.assign({}, v46System, extra))).items, [])
+const submenuIds = (candidates, menuId, query) => RootSearch.submenuSections(candidates, menuId, query, { commands: {}, frecency: {}, nowMs: Date.now() }, deps).flatMap(s => s.rows.map(r => r.candidate.id))
+const rootIds = (candidates, query) => RootSearch.rootSections(candidates, query, { commands: {}, frecency: {}, nowMs: Date.now() }, deps).flatMap(s => s.rows.map(r => r.candidate.id))
+
+test("Omarchy 4.6 alt: Reboot carries Reboot to BIOS, which its menu lists only in a search", () => {
+  const candidates = RootSearch.menuCandidates(altTree(), { when: { "system.firmware": true } }, {}, deps)
+  const reboot = candidates.find(c => c.id === "omarchy:system.reboot")
+  const firmware = candidates.find(c => c.id === "omarchy:system.firmware")
+  assert.deepEqual(reboot.alt, { id: firmware.id, menuIdentity: firmware.menuIdentity, title: "Reboot to BIOS", glyph: "󰘚", glyphFont: "" })
+  assert.equal(firmware.alt, undefined)
+  assert.deepEqual(submenuIds(candidates, "system", ""), ["omarchy:system.reboot", "omarchy:system.shutdown"])
+  assert.ok(submenuIds(candidates, "system", "bios").includes(firmware.id))
+  assert.ok(rootIds(candidates, "firmware").includes(firmware.id))
+  assert.ok(rootIds(candidates, "uefi").includes(firmware.id), "its description is searchable")
+})
+
+test("Omarchy 4.6 alt: the stand-in's guards and the row's own disabled guard keep the row as it is", () => {
+  for (const [name, guards, extra] of [
+    ["stand-in's when fails", { when: { "system.firmware": false } }],
+    ["stand-in is disabled", { when: {}, disabled: { "system.firmware": true } }],
+    ["row is disabled", { when: {}, disabled: { "system.reboot": true } }],
+    ["stand-in's menu is hidden", { when: { hidden: false } }, { "system.reboot": { label: "Reboot", alt: "hidden.firmware", action: "omarchy-system reboot" }, hidden: { label: "Hidden" }, "hidden.firmware": { label: "Firmware", action: "omarchy-system firmware" } }],
+    ["alt names a submenu", { when: {} }, { "system.reboot": { label: "Reboot", alt: "system", action: "omarchy-system reboot" } }],
+    ["alt names nothing", { when: {} }, { "system.reboot": { label: "Reboot", alt: "system.missing", action: "omarchy-system reboot" } }]
+  ]) {
+    const candidates = RootSearch.menuCandidates(altTree(extra), guards, {}, deps)
+    assert.equal(candidates.find(c => c.id === "omarchy:system.reboot").alt, undefined, name)
+  }
+  // A stand-in its own guard hides is gone from searches too; an alt that
+  // names a submenu hides nothing.
+  const hidden = RootSearch.menuCandidates(altTree(), { when: { "system.firmware": false } }, {}, deps)
+  assert.ok(!rootIds(hidden, "firmware").includes("omarchy:system.firmware"))
+  const toMenu = RootSearch.menuCandidates(altTree({ "system.reboot": { label: "Reboot", alt: "system", action: "x" } }), {}, {}, deps)
+  assert.ok(rootIds(toMenu, "").includes("omarchy:system"), "the submenu an alt names stays listed")
+})
+
+test("Omarchy 4.5 menus have no stand-ins and list as before", () => {
+  const parsed = OmarchyMenu.parse(fs.readFileSync(path.join(__dirname, "fixtures/omarchy-menu-v4.5.0.jsonc"), "utf8"))
+  const tree = OmarchyMenu.buildTree(parsed.items, [])
+  const candidates = RootSearch.menuCandidates(tree, {}, {}, deps)
+  assert.deepEqual(candidates.filter(c => c.alt || c.altStandIn), [])
+  assert.deepEqual(Object.keys(OmarchyMenu.altStandIns(tree)), [])
+})
+
+test("Omarchy 4.6 alt: Enter with Alt held runs the stand-in, and asks the stand-in's question", () => {
+  const tree = altTree()
+  let candidates = RootSearch.menuCandidates(tree, {}, {}, deps)
+  const commands = []
+  const backend = {
+    decorated: id => candidates.find(c => c.id === id),
+    recordVisit() {},
+    runShell: command => commands.push(command)
+  }
+  const context = vm.createContext({ backend, rebuildTimer: { running: false }, RootSearch })
+  const perform = backendFunction("performAction", "data", context)
+  const sent = []
+  for (const altHeld of [false, true]) {
+    const window = { altHeld, actionPanelOpen: false, t: text => text, query: "", request: data => { sent.push(data); perform(data) } }
+    context.window = window
+    window.selectedRow = backendFunction("rowData", "c, kind", context, launcher)(backend.decorated("omarchy:system.reboot"), "item")
+    backendFunction("perform", "actionId, index", context, launcher)("open")
+  }
+  assert.deepEqual(sent.map(d => d.id), ["omarchy:system.reboot", "omarchy:system.firmware"])
+  assert.deepEqual(commands, ["omarchy-system reboot", "omarchy-system firmware"])
+  assert.equal(RootSearch.confirmationFor(sent[0].id, "open").title, "Restart")
+  assert.equal(RootSearch.confirmationFor(sent[1].id, "open").title, "Restart to Firmware Setup")
+  // A stand-in that changed after the row was shown is refused, as any row is.
+  candidates = RootSearch.menuCandidates(altTree({ "system.firmware": { label: "Reboot to BIOS", action: "changed" } }), {}, {}, deps)
+  assert.throws(() => perform(sent[1]), /Unknown command/)
+  // Alt with any action but open (Alt+Shift+D hides the row) acts on the row.
+  const window = { altHeld: true, actionPanelOpen: false, t: text => text, query: "", request: data => sent.push(data) }
+  context.window = window
+  window.selectedRow = backendFunction("rowData", "c, kind", context, launcher)(backend.decorated("omarchy:system.reboot"), "item")
+  backendFunction("perform", "actionId, index", context, launcher)("disable")
+  assert.equal(sent.at(-1).id, "omarchy:system.reboot")
+})
