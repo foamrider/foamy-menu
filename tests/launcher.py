@@ -479,7 +479,7 @@ with open(path, "w") as f:
 """)
     (stubs / "omarchy").chmod(0o755)
     # Steam Games (off until the test turns it on): two installed games, one
-    # with a cover and a small icon, one with neither; a tool is left out.
+    # with a cover and a small icon, one with an unsupported cover and its own icon; a tool is left out.
     # Enter goes through the uwsm-app stub.
     steam = home / ".local/share/Steam"
     (steam / "steamapps").mkdir(parents=True)
@@ -496,8 +496,22 @@ with open(path, "w") as f:
         )
     art = steam / "appcache/librarycache/548430"
     art.mkdir(parents=True)
-    (art / "library_600x900.jpg").write_bytes(png(60, 90, (200, 80, 40)))
+    subprocess.run(
+        ["/usr/bin/magick", "PNG:-", f"JPEG:{art / 'library_600x900.jpg'}"],
+        input=png(60, 90, (200, 80, 40)),
+        check=True,
+        timeout=5,
+    )
     (art / "e033e23c29a192a17c16a7645a2b423ac64ff447.jpg").write_bytes(png(32, 32, (40, 120, 200)))
+    scope_art = run.base / "ordinary-scope.png"
+    scope_art.write_bytes(png(24, 24, (30, 20, 90)))
+    run.env["FOAMY_SCOPE_ART"] = str(scope_art)
+    # An ordinary PPM is outside the Steam raster allowlist. The grid must
+    # show the fallback even though Qt itself can display this format.
+    other_art = steam / "appcache/librarycache/8930"
+    other_art.mkdir()
+    (other_art / "library_600x900.jpg").write_bytes(b"P6\n2 2\n255\n" + bytes((20, 80, 140)) * 4)
+    (other_art / "e033e23c29a192a17c16a7645a2b423ac64ff447.jpg").write_bytes(png(24, 24, (140, 90, 10)))
     (stubs / "uwsm-app").write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$FOAMY_LAUNCH_FILE"\n')
     (stubs / "uwsm-app").chmod(0o755)
     # The runtime's hung command scope and hung guard batch write their pids

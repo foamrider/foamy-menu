@@ -3,8 +3,8 @@
 //! Prints every installed Steam game, one per line as
 //! `name<TAB>appid<TAB><TAB>icon<TAB>cover` (the subtitle is left empty),
 //! sorted case-insensitively by name. `icon` and `cover` are absolute paths
-//! to artwork Steam keeps on disk, or empty. Prints nothing when there is no
-//! Steam installation.
+//! to artwork Steam keeps on disk, or empty. The launcher passes these paths
+//! to `steam-art` for bounded thumbnails at display time. Prints nothing without Steam.
 //!
 //! Where it looks:
 //!
@@ -37,7 +37,9 @@
 //!   `common/type` keeps games, applications, demos, betas and mods,
 //!   dropping tools (Proton, the Steam Linux Runtime) and redistributables.
 //!   An app without an entry is kept unless its name is one of those tools,
-//!   and has no client icon.
+//!   and has no client icon. A manifest's exact `appid_<id>` placeholder
+//!   takes its display title from `common/name`, then the manifest's
+//!   `installdir` label, then the original placeholder.
 //! - Art, under `appcache/librarycache/<appid>/` (files at the top or one
 //!   level down, in content-hash folders), or the older flat
 //!   `librarycache/<appid>_<name>`:
@@ -82,9 +84,9 @@
 //! no longer than the data region (entries that overlap or repeat end the
 //! shard there). A shard's
 //! KeyValues are walked in place and its string table becomes one byte per
-//! string. Of an entry only `common/type`, `clienticon` and `icon` are kept,
+//! string. Of an entry only `common/name`, `type`, `clienticon` and `icon` are kept,
 //! as UTF-8 or UTF-16 text, and each is checked where it lies before it is
-//! copied: an icon only when it is a hash (40 hexadecimal characters), a
+//! copied: a title only up to [`MAX_NAME_CHARS`], an icon only when it is a hash (40 hexadecimal characters), a
 //! type only up to [`MAX_TYPE_CHARS`] (a longer one is a type that is not
 //! kept). The older appinfo.vdf is still parsed into a tree with a copy of
 //! every key and value, within [`MAX_APPINFO_ENTRY`] per entry.
@@ -166,10 +168,11 @@ const COVER_NAMES: [&str; 4] = [
 ];
 
 /// A KeyValues node, text or binary. Numbers in binary KeyValues are kept as
-/// their decimal text; keys keep their case and are matched without it.
+/// their decimal text, distinguished from strings; keys keep their case and are matched without it.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Kv {
     Str(String),
+    Number(String),
     Obj(Vec<(String, Kv)>),
 }
 
@@ -180,13 +183,13 @@ impl Kv {
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(key))
                 .map(|(_, v)| v),
-            Kv::Str(_) => None,
+            Kv::Str(_) | Kv::Number(_) => None,
         }
     }
 
     fn str(&self, key: &str) -> Option<&str> {
         match self.get(key)? {
-            Kv::Str(s) => Some(s),
+            Kv::Str(s) | Kv::Number(s) => Some(s),
             Kv::Obj(_) => None,
         }
     }
@@ -194,7 +197,7 @@ impl Kv {
     fn children(&self) -> &[(String, Kv)] {
         match self {
             Kv::Obj(children) => children,
-            Kv::Str(_) => &[],
+            Kv::Str(_) | Kv::Number(_) => &[],
         }
     }
 }
@@ -202,6 +205,7 @@ impl Kv {
 /// What appinfo.vdf says about one app (its `common` section).
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct AppInfo {
+    name: Option<String>,
     pub(crate) kind: Option<String>,
     pub(crate) clienticon: Option<String>,
     pub(crate) icon: Option<String>,
@@ -281,15 +285,20 @@ pub(crate) fn list(root: &Path) -> io::Result<Vec<Game>> {
     let cache = root.join("appcache/librarycache");
     let mut games: Vec<Game> = installed
         .into_iter()
-        .filter(|(appid, name)| is_game(infos.get(appid), name))
-        .map(|(appid, name)| {
+        .filter_map(|(appid, title)| {
             let info = infos.get(&appid);
-            Game {
+            let name = match title {
+                ManifestTitle::Name(name) => name,
+                ManifestTitle::Placeholder(fallback) => {
+                    info.and_then(|i| i.name.clone()).unwrap_or(fallback)
+                }
+            };
+            is_game(info, &name).then(|| Game {
                 appid,
                 icon: find_icon(root, &cache, appid, info),
                 cover: find_cover(&cache, appid),
                 name,
-            }
+            })
         })
         .collect();
     games.sort_by(|a, b| {
@@ -347,7 +356,7 @@ pub(crate) fn libraries(root: &Path) -> Vec<PathBuf> {
             Kv::Obj(_) => value.str("path"),
             // Before 2021: "1" "/mnt/games/SteamLibrary".
             Kv::Str(path) if key.bytes().all(|b| b.is_ascii_digit()) => Some(path.as_str()),
-            Kv::Str(_) => None,
+            Kv::Str(_) | Kv::Number(_) => None,
         };
         let Some(path) = path.filter(|p| p.starts_with('/')) else {
             continue;
@@ -363,10 +372,16 @@ pub(crate) fn libraries(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// `(appid, name)` of each app manifest in a library, by file name; each
+enum ManifestTitle {
+    Name(String),
+    /// The best local label if app info lacks a usable title.
+    Placeholder(String),
+}
+
+/// `(appid, title)` of each app manifest in a library, by file name; each
 /// manifest is read when the iterator reaches it, and none once `budget`
 /// (bytes, charged for every read) is used up.
-pub(crate) fn manifests(library: &Path, budget: &mut u64) -> impl Iterator<Item = (u32, String)> {
+fn manifests(library: &Path, budget: &mut u64) -> impl Iterator<Item = (u32, ManifestTitle)> {
     let mut files: Vec<(u32, PathBuf)> = fs::read_dir(library.join("steamapps"))
         .into_iter()
         .flatten()
@@ -387,7 +402,7 @@ pub(crate) fn manifests(library: &Path, budget: &mut u64) -> impl Iterator<Item 
 }
 
 /// `(appid, name)` of one app manifest when it gives an installed app.
-fn manifest(appid: u32, path: &Path, budget: &mut u64) -> Option<(u32, String)> {
+fn manifest(appid: u32, path: &Path, budget: &mut u64) -> Option<(u32, ManifestTitle)> {
     let limit = MAX_VDF_BYTES.min(*budget);
     let data = match read_limited(path, limit) {
         Ok(data) => data,
@@ -409,7 +424,24 @@ fn manifest(appid: u32, path: &Path, budget: &mut u64) -> Option<(u32, String)> 
     if matches!(state.str("StateFlags"), Some("0" | "1")) {
         return None;
     }
-    Some((appid, clean_name(state.str("name")?)?))
+    let name = clean_name(state.str("name")?)?;
+    let title = if name
+        .strip_prefix("appid_")
+        .is_some_and(|id| id == appid.to_string())
+    {
+        // Steam sometimes substitutes the app ID for the manifest title.
+        // The install directory is only a label and is never opened here.
+        let fallback = state
+            .str("installdir")
+            .filter(|dir| !dir.contains(['/', '\\']))
+            .and_then(checked_title)
+            .filter(|dir| dir != "." && dir != "..")
+            .unwrap_or(name);
+        ManifestTitle::Placeholder(fallback)
+    } else {
+        ManifestTitle::Name(name)
+    };
+    Some((appid, title))
 }
 
 fn parse_appid(text: &str) -> Option<u32> {
@@ -430,6 +462,15 @@ fn clean_name(name: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
+/// Only a bounded, non-placeholder label may replace a manifest title.
+fn checked_title(text: &str) -> Option<String> {
+    // The launcher measures titles in JavaScript UTF-16 code units.
+    if text.encode_utf16().take(MAX_NAME_CHARS + 1).count() > MAX_NAME_CHARS {
+        return None;
+    }
+    clean_name(text).filter(|s| s.strip_prefix("appid_").and_then(parse_appid).is_none())
+}
+
 // ------------------------------------------------------------------ art
 
 fn is_hash(text: &str) -> bool {
@@ -442,11 +483,11 @@ fn usable(path: PathBuf) -> Option<PathBuf> {
     if text.chars().any(char::is_control) {
         return None;
     }
-    fs::metadata(&path).ok()?.is_file().then_some(path)
+    fs::symlink_metadata(&path).ok()?.is_file().then_some(path)
 }
 
 fn modified(path: &Path) -> SystemTime {
-    fs::metadata(path)
+    fs::symlink_metadata(path)
         .and_then(|m| m.modified())
         .unwrap_or(SystemTime::UNIX_EPOCH)
 }
@@ -874,6 +915,7 @@ enum ShardKey {
     AppId,
     Common,
     Type,
+    Name,
     ClientIcon,
     Icon,
 }
@@ -899,6 +941,8 @@ fn shard_keys(table: &[u8], count: usize) -> Option<Vec<ShardKey>> {
             ShardKey::AppId
         } else if is("common") {
             ShardKey::Common
+        } else if is("name") {
+            ShardKey::Name
         } else if is("type") {
             ShardKey::Type
         } else if is("clienticon") {
@@ -931,6 +975,7 @@ struct Common {
     common: bool,
     /// The first `appinfo/appid`, when it is a 32-bit integer.
     appid: Option<Option<u32>>,
+    name: Option<Option<String>>,
     kind: Option<Option<String>>,
     clienticon: Option<Option<String>>,
     icon: Option<Option<String>>,
@@ -942,6 +987,27 @@ struct Common {
 enum Text<'a> {
     Utf8(&'a [u8]),
     Wide(&'a [u8]),
+}
+
+/// Check the encoded length before allocating for a UTF-16 title.
+fn title_text(text: Text) -> Option<String> {
+    match text {
+        Text::Utf8(bytes) if bytes.len() <= MAX_NAME_CHARS * 4 => {
+            checked_title(std::str::from_utf8(bytes).ok()?)
+        }
+        Text::Wide(bytes) if bytes.len() <= MAX_NAME_CHARS * 4 => {
+            let units = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&unit| u16::from_le_bytes(unit));
+            let title = char::decode_utf16(units)
+                .collect::<Result<String, _>>()
+                .ok()?;
+            checked_title(&title)
+        }
+        _ => None,
+    }
 }
 
 /// An icon's file name, when the text is a hash (40 hexadecimal
@@ -1001,10 +1067,11 @@ fn shard_app_info(blob: &[u8], keys: &[ShardKey], appid: u32) -> Entry {
     if walk_shard_object(blob, &mut pos, keys, Level::Top, 0, &mut found).is_none() {
         return Entry::Unparsed;
     }
-    if found.appid.flatten().is_some_and(|inside| inside != appid) {
+    if found.appid.is_some_and(|inside| inside != Some(appid)) {
         return Entry::OtherApp;
     }
     Entry::Info(AppInfo {
+        name: found.name.flatten(),
         kind: found.kind.flatten(),
         clienticon: found.clienticon.flatten(),
         icon: found.icon.flatten(),
@@ -1082,6 +1149,7 @@ fn walk_shard_object(
         }
         // The first field of a name counts; one that is not text is absent.
         match key {
+            ShardKey::Name if found.name.is_none() => found.name = Some(text.and_then(title_text)),
             ShardKey::Type if found.kind.is_none() => found.kind = Some(text.map(type_text)),
             ShardKey::ClientIcon if found.clienticon.is_none() => {
                 found.clienticon = Some(text.and_then(hash_text));
@@ -1172,7 +1240,15 @@ pub(crate) fn read_appinfo(
         reader.read_exact(&mut data)?;
         let mut pos = header;
         if let Some(kv) = parse_binary(&data, &mut pos, strings.as_deref(), 0) {
-            out.insert(appid, app_info(&Kv::Obj(kv)));
+            let root = Kv::Obj(kv);
+            if let Some(info) = root.get("appinfo") {
+                // Older records may omit the inner ID. When present it must match the index.
+                if info.get("appid").is_none()
+                    || info.str("appid").and_then(parse_appid) == Some(appid)
+                {
+                    out.insert(appid, app_info(info));
+                }
+            }
         }
     }
     Ok(out)
@@ -1196,9 +1272,13 @@ fn read_string_table<R: Read>(reader: &mut R) -> io::Result<Vec<String>> {
 }
 
 fn app_info(kv: &Kv) -> AppInfo {
-    let common = kv.get("appinfo").and_then(|a| a.get("common"));
+    let common = kv.get("common");
     let field = |key: &str| common.and_then(|c| c.str(key)).map(str::to_owned);
     AppInfo {
+        name: common.and_then(|c| match c.get("name")? {
+            Kv::Str(name) => checked_title(name),
+            _ => None,
+        }),
         kind: field("type"),
         clienticon: field("clienticon"),
         icon: field("icon"),
@@ -1243,7 +1323,7 @@ fn parse_binary(
             0x02 | 0x03 | 0x04 | 0x06 => {
                 let raw = u32_at(data, *pos)?;
                 *pos += 4;
-                Kv::Str(match kind {
+                Kv::Number(match kind {
                     0x02 => (raw as i32).to_string(),
                     0x03 => f32::from_bits(raw).to_string(),
                     _ => raw.to_string(),
@@ -1252,7 +1332,7 @@ fn parse_binary(
             0x07 | 0x0a => {
                 let raw = u64::from_le_bytes(data.get(*pos..*pos + 8)?.try_into().ok()?);
                 *pos += 8;
-                Kv::Str(if kind == 0x0a {
+                Kv::Number(if kind == 0x0a {
                     (raw as i64).to_string()
                 } else {
                     raw.to_string()
@@ -1629,6 +1709,7 @@ mod tests {
             assert_eq!(
                 infos.get(&7),
                 Some(&AppInfo {
+                    name: None,
                     kind: Some("Game".into()),
                     clienticon: Some(HASH_A.into()),
                     icon: Some(HASH_B.into())
@@ -1645,6 +1726,45 @@ mod tests {
         truncated.truncate(40);
         let truncated = root.write("truncated.vdf", truncated);
         assert!(read_appinfo(&truncated, &HashSet::from([7])).is_err());
+    }
+
+    #[test]
+    fn placeholder_titles_from_each_appinfo_format_are_bounded_and_cleaned() {
+        let root = Root::new();
+        root.write(
+            "steamapps/appmanifest_7.acf",
+            br#""AppState" { "appid" "7" "name" "appid_7" "installdir" "Local Game" }"#,
+        );
+        let longest = "🚀".repeat(MAX_NAME_CHARS / 2);
+        let over = "x".repeat(MAX_NAME_CHARS + 1);
+        for (name, expected) in [
+            ("  A\tGame  ", "A Game"),
+            (longest.as_str(), longest.as_str()),
+            (over.as_str(), "Local Game"),
+            ("  ", "Local Game"),
+            ("appid_7", "Local Game"),
+        ] {
+            for version in [APPINFO_V27, APPINFO_V28, APPINFO_V29] {
+                root.write(
+                    "appcache/appinfo.vdf",
+                    appinfo(version, &[(7, &[("name", name)])]),
+                );
+                assert_eq!(
+                    list(&root.0).unwrap()[0].name,
+                    expected,
+                    "version {version:#x}"
+                );
+            }
+            fs::remove_file(root.0.join("appcache/appinfo.vdf")).unwrap();
+            for value in [Val::Text(name), Val::Wide(name)] {
+                let file = root.write(
+                    "appcache/appinfo/appinfo_00.vdf",
+                    shard_of(7, entry(vec![("name", value)])),
+                );
+                assert_eq!(list(&root.0).unwrap()[0].name, expected, "shard");
+                fs::remove_file(file).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -2172,6 +2292,7 @@ mod tests {
         assert_eq!(
             app_infos(&root.0, &HashSet::from([7])).get(&7),
             Some(&AppInfo {
+                name: None,
                 kind: Some("Game".into()),
                 clienticon: Some(HASH_A.into()),
                 icon: Some(HASH_B.into())
@@ -2458,6 +2579,17 @@ mod tests {
             read(&[(7, at_8, size_8), (7, at_7, size_7)], &[7]),
             (Some(Some(HASH_A.into())), None),
             "and its own entry later in the shard is still used"
+        );
+        assert_eq!(
+            entry_info(entry_of(vec![(
+                "appinfo",
+                Val::Obj(vec![
+                    ("appid", Val::Text("eight")),
+                    ("common", Val::Obj(vec![("name", Val::Text("Wrong game"))])),
+                ]),
+            )])),
+            None,
+            "a present invalid identity cannot supply another game's metadata"
         );
         // An entry without the field is the app its index entry names.
         assert_eq!(
@@ -2757,6 +2889,7 @@ mod tests {
         assert_eq!(
             infos.get(&7),
             Some(&AppInfo {
+                name: None,
                 kind: Some(String::new()),
                 clienticon: None,
                 icon: None

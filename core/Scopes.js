@@ -93,6 +93,8 @@ function isNativeCommand(argv) {
 // Includes, from the bundled helper (search/src/ssh_hosts.rs).
 var SSH_HOSTS_COMMAND = nativeCommand("foamy-menu-search", ["ssh-hosts"])
 
+var STEAM_GAMES_COMMAND = nativeCommand("foamy-menu-search", ["steam-games"])
+
 var BUILTINS = [
   {
     id: "ssh",
@@ -139,7 +141,7 @@ var BUILTINS = [
     placeholder: "Search games…",
     emptyText: "No installed Steam games",
     // Installed games with their icons and covers (search/src/steam_games.rs).
-    source: { type: "command", command: nativeCommand("foamy-menu-search", ["steam-games"]) },
+    source: { type: "command", command: STEAM_GAMES_COMMAND.slice() },
     // Through the steam:// handler, so the Flatpak works too.
     open: ["uwsm-app", "--", "xdg-open", "steam://rungameid/{value}"],
     openTitle: "Play",
@@ -328,6 +330,7 @@ function normalize(raw) {
     actions: actions(raw.actions, errors),
     builtin: raw.builtin === true
   }
+  scope.steamArtwork = !!scope.source && JSON.stringify(scope.source.command) === JSON.stringify(STEAM_GAMES_COMMAND)
   if (scope.suggest && !/^https:\/\/[^\s]*\{query\}/.test(scope.suggestUrl)) errors.push("suggest needs a suggestUrl: an https URL with {query}")
   // Typed text reaches the scope's commands as is: freeText needs a pattern
   // that keeps out what the command would misread (an option, for ssh).
@@ -508,8 +511,12 @@ function itemCandidate(scope, item, t) {
     glyph: scope.icon,
     iconName: scope.icon ? "" : scope.iconName,
     // The grid's picture: the item's own, else the scope's icon name.
-    image: item.icon || "",
-    cover: item.cover || "",
+    // A reused delegate can observe ListModel roles changing individually.
+    // Only these decoder inputs may ever contain a Steam cache path.
+    steamIconPath: scope.steamArtwork ? item.icon || "" : "",
+    steamCoverPath: scope.steamArtwork ? item.cover || "" : "",
+    image: scope.steamArtwork ? "" : item.icon || "",
+    cover: scope.steamArtwork ? "" : item.cover || "",
     fallbackIcon: scope.iconName || "",
     rootSearch: { when: "never" }
   }

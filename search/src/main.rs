@@ -8,6 +8,7 @@ mod catalogs;
 mod engine;
 mod protocol;
 mod ssh_hosts;
+mod steam_art;
 mod steam_games;
 mod strictness;
 
@@ -29,8 +30,9 @@ fn main() -> ExitCode {
         [] => {}
         [command] if command == "ssh-hosts" => return ssh_hosts::main(),
         [command] if command == "steam-games" => return steam_games::main(),
+        [command, path] if command == "steam-art" => return steam_art::main(path.as_ref()),
         _ => {
-            eprintln!("usage: foamy-menu-search [ssh-hosts | steam-games]");
+            eprintln!("usage: foamy-menu-search [ssh-hosts | steam-games | steam-art PATH]");
             return ExitCode::from(2);
         }
     }

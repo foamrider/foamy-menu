@@ -18,6 +18,8 @@ The bundled flea-search helper retains its license and provenance in `search/`.
 ## Install and use
 
 Requires Omarchy 4.5 or 4.6 with Quickshell and the stock menu components.
+Steam artwork uses ImageMagick and Bubblewrap. Games show their fallback
+icon if either tool is unavailable.
 Search uses the bundled helper (`bin/x86_64/` and `bin/aarch64/foamy-menu-search`,
 static binaries, no Rust needed) in every view: the root search, submenus,
 the Apps grid, a scope's items and the settings. It starts with the first
@@ -256,7 +258,10 @@ installed game shows up). It finds Steam in `~/.steam/steam`,
 `steamapps/libraryfolders.vdf` and its `appmanifest_*.acf` files, and takes
 from Steam's app info what each app is (tools such as Proton and the
 Steam Linux Runtime are left out) and its high-resolution icon
-(`steam/games/<hash>.ico`). The app info is the folder `appcache/appinfo/`
+(`steam/games/<hash>.ico`). Games and search use the manifest title. When
+Steam supplies `appid_<id>` as that title, they use the local app info name,
+then the manifest’s install directory name. If both are unavailable, the game
+keeps its placeholder and can still launch by ID. The app info is the folder `appcache/appinfo/`
 (`appinfo_00.vdf` … `appinfo_ff.vdf`) of current Steam clients, then, for
 apps it lacks, the file `appcache/appinfo.vdf` of older ones. A file there
 that cannot be read or is not in the expected form is left out without a
@@ -267,7 +272,16 @@ A game whose entry would pass that is looked up in `appcache/appinfo.vdf`
 when that file is present; without an entry there it has no `.ico` and shows
 the small JPEG icon from Steam's cache when that exists. Covers come from Steam's own cache,
 `appcache/librarycache/<appid>/`, so a game shows its cover once Steam has
-shown it. Only installed games are listed. `FOAMY_STEAM_ROOT` names another
+shown it. For each displayed picture the helper reads up to 5 MiB and checks
+the dimensions on the same bytes it converts. It accepts local JPEG, PNG and
+ICO artwork up to 4096 pixels per side and 4,194,304 pixels per frame. For
+an ICO it selects the largest frame. ImageMagick runs in Bubblewrap without
+network access and returns raw pixels. The helper puts them in a 32-bit
+bitmap of up to 256 × 384 pixels, preserving transparency. Qt receives only
+this bitmap.
+An unavailable or rejected cover falls back to the game's icon, then the
+Steam icon. An unavailable artwork helper also logs a warning in Quickshell.
+Only installed games are listed. `FOAMY_STEAM_ROOT` names another
 Steam folder (for tests).
 
 ### Web search (built in)
