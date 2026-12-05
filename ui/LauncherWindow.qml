@@ -483,7 +483,7 @@ OverlayWindow {
     return r.ok ? r.data : []
   }
 
-  function perform(actionId, index) {
+  function perform(actionId, index, alternate) {
     if (window.searchPending)
       return
     if (index !== undefined && index >= 0)
@@ -496,11 +496,15 @@ OverlayWindow {
     // With Alt held the row shows its stand-in, so opening it runs the
     // stand-in under its own id: that id picks the confirmation, and its
     // identity is checked as any row's is.
-    const alt = actionId === "open" && window.altHeld && row.altItemId !== ""
+    const alt = actionId === "open" && alternate === true && row.altItemId !== ""
     window.request({
       id: alt ? row.altItemId : row.itemId,
       action: actionId,
       shownMenuIdentity: alt ? row.altShownMenuIdentity : row.shownMenuIdentity,
+      altFrom: alt ? {
+        id: row.itemId,
+        menuIdentity: row.shownMenuIdentity
+      } : null,
       query: window.query
     })
   }
@@ -553,10 +557,10 @@ OverlayWindow {
     window.request(payload)
   }
 
-  function performNth(n) {
+  function performNth(n, alternate) {
     var list = window.actionsForSelected()
     if (list.length > n)
-      window.perform(list[n].id)
+      window.perform(list[n].id, undefined, alternate)
   }
 
   function performIfOffered(actionIds) {
@@ -1119,7 +1123,7 @@ OverlayWindow {
         return true
       }
       if (enter) {
-        window.performNth(0)
+        window.performNth(0, alt)
         return true
       }
       if (key === Qt.Key_Tab && !shift && window.tryEnterScope())
@@ -1576,7 +1580,7 @@ OverlayWindow {
           // The click's own Alt decides, as in the stock menu.
           onClicked: function (i, modifiers) {
             window.altHeld = (modifiers & Qt.AltModifier) !== 0
-            window.perform("open", i)
+            window.perform("open", i, window.altHeld)
           }
         }
       }

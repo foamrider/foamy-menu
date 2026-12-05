@@ -7,6 +7,7 @@ const vm = require("node:vm")
 const { execFileSync } = require("node:child_process")
 const OmarchyMenu = require("../core/OmarchyMenu.js")
 const RootSearch = require("../core/RootSearch.js")
+const Rpc = require("../core/Rpc.js")
 const Ranker = require("../core/Ranker.js")
 const Frecency = require("../core/Frecency.js")
 
@@ -23,40 +24,62 @@ function backendFunction(name, params, context, source = backendSource) {
 
 const launcher = fs.readFileSync(path.join(__dirname, "../ui/LauncherWindow.qml"), "utf8")
 
-function harness(tree) {
-  const menuSource = { tree }
+function harness(tree, guards = {}) {
+  const menuSource = { tree, guards }
+  const preferences = {}
   const rebuildTimer = { running: false, stop() { this.running = false } }
   const commands = []
   const summons = []
   const visits = []
-  let candidates = RootSearch.menuCandidates(tree, {}, {}, deps)
   const backend = {
-    decorated: id => candidates.find(c => c.id === id),
-    rebuildCandidates: () => { candidates = RootSearch.menuCandidates(menuSource.tree, {}, {}, deps) },
+    deps, registry: Rpc.createRegistry(), tr: text => text, scopeItem: () => null, settingItem: () => null,
+    searchContext: () => ({ commands: preferences, nowMs: 0 }),
+    updateCommand(id, update) { preferences[id] = update(preferences[id] || {}) },
+    rebuildCandidates() {
+      const rows = RootSearch.menuCandidates(menuSource.tree, menuSource.guards, {}, deps)
+      this.candidatesById = Object.fromEntries(rows.map(row => [row.id, row]))
+    },
     runShell: command => commands.push(command),
     recordVisit: (id, query) => visits.push({ id, query }),
     summonPlugin: (id, payload) => summons.push({ id, payload: JSON.parse(payload) })
   }
-  const context = vm.createContext({ backend, menuSource, rebuildTimer, OmarchyMenu, RootSearch })
+  const context = vm.createContext({ backend, menuSource, rebuildTimer, OmarchyMenu, RootSearch, Rpc })
   backend.openMenu = backendFunction("openMenu", "item", context)
-  const perform = backendFunction("performAction", "data", context)
-  function select(id) {
+  backend.rebuildCandidates()
+  backend.decorated = backendFunction("decorated", "id", context)
+  backend.performAction = backendFunction("performAction", "data", context)
+  backendFunction("registerServices", "", context)()
+  function perform(data) {
+    const reply = Rpc.callSync(backend.registry, "rootSearch.performAction", data)
+    if (!reply.ok) throw new Error(reply.error)
+    return reply.data
+  }
+  function select(id, altHeld = false) {
     let result
-    const window = { actionPanelOpen: true, t: text => text, request: data => { result = perform(data) } }
-    context.window = window
-    window.selectedRow = backendFunction("rowData", "c, kind", context, launcher)(backend.decorated(id), "item")
-    const activate = backendFunction("perform", "actionId, index", context, launcher)
-    return () => {
-      activate("open")
-      return result
+    const window = {
+      actionPanelOpen: true, altHeld, t: text => text, push() {}, dismissRequested() {}, rebuild() {},
+      backend: { callSync(method, data) {
+        const reply = Rpc.callSync(backend.registry, method, data)
+        result = reply.data
+        return reply
+      } },
+      showToast(style, title) { if (style === "failure") throw new Error(title) }
     }
+    context.window = window
+    window.request = backendFunction("request", "payload", context, launcher)
+    window.selectedRow = backendFunction("rowData", "c, kind", context, launcher)(backend.decorated(id), "item")
+    const activate = backendFunction("perform", "actionId, index, alternate", context, launcher)
+    const confirm = backendFunction("confirmAlert", "", context, launcher)
+    const run = (action = "open") => { activate(action, undefined, altHeld); return result }
+    run.confirm = () => { confirm(); return result }
+    return run
   }
   function changeTree(next, pending) {
     menuSource.tree = next
     if (pending) rebuildTimer.running = true
     else backend.rebuildCandidates()
   }
-  return { summons, visits, commands, select, changeTree, open: id => JSON.parse(JSON.stringify(perform({ id }))) }
+  return { summons, visits, commands, preferences, select, changeTree, open: id => JSON.parse(JSON.stringify(perform({ id }))) }
 }
 
 // The selected rows of the supported Omarchy release.
@@ -77,7 +100,7 @@ function harness(tree) {
     }
     assert.ok(providers[appearance + ".font"])
     assert.ok(providers["update.kernel"])
-    const candidates = RootSearch.menuCandidates(tree, {}, providers, deps)
+    const candidates = RootSearch.menuCandidates(tree, { when: { "update.kernel": true, "trigger.toggle.nightlight-on": true } }, providers, deps)
     for (const [id, rows] of Object.entries(providers)) {
       const sections = RootSearch.submenuSections(candidates, id, "", { commands: {}, frecency: {}, nowMs: Date.now() }, deps)
       assert.deepEqual(sections.flatMap(s => s.rows.map(r => r.candidate.id)), rows.map(r => "omarchy:" + r.id))
@@ -261,8 +284,8 @@ test("Omarchy 4.6 alt: Reboot carries Reboot to BIOS, which its menu lists only 
 test("Omarchy 4.6 alt: the stand-in's guards and the row's own disabled guard keep the row as it is", () => {
   for (const [name, guards, extra] of [
     ["stand-in's when fails", { when: { "system.firmware": false } }],
-    ["stand-in is disabled", { when: {}, disabled: { "system.firmware": true } }],
-    ["row is disabled", { when: {}, disabled: { "system.reboot": true } }],
+    ["stand-in is disabled", { when: { "system.firmware": true }, disabled: { "system.firmware": true } }],
+    ["row is disabled", { when: { "system.firmware": true }, disabled: { "system.reboot": true } }],
     ["stand-in's menu is hidden", { when: { hidden: false } }, { "system.reboot": { label: "Reboot", alt: "hidden.firmware", action: "omarchy-system reboot" }, hidden: { label: "Hidden" }, "hidden.firmware": { label: "Firmware", action: "omarchy-system firmware" } }],
     ["alt names a submenu", { when: {} }, { "system.reboot": { label: "Reboot", alt: "system", action: "omarchy-system reboot" } }],
     ["alt names nothing", { when: {} }, { "system.reboot": { label: "Reboot", alt: "system.missing", action: "omarchy-system reboot" } }]
@@ -287,34 +310,66 @@ test("Omarchy 4.5 menus have no stand-ins and list as before", () => {
 })
 
 test("Omarchy 4.6 alt: Enter with Alt held runs the stand-in, and asks the stand-in's question", () => {
-  const tree = altTree()
-  let candidates = RootSearch.menuCandidates(tree, {}, {}, deps)
-  const commands = []
-  const backend = {
-    decorated: id => candidates.find(c => c.id === id),
-    recordVisit() {},
-    runShell: command => commands.push(command)
-  }
-  const context = vm.createContext({ backend, rebuildTimer: { running: false }, RootSearch })
-  const perform = backendFunction("performAction", "data", context)
-  const sent = []
+  const h = harness(altTree(), { when: { "system.firmware": true } })
   for (const altHeld of [false, true]) {
-    const window = { altHeld, actionPanelOpen: false, t: text => text, query: "", request: data => { sent.push(data); perform(data) } }
-    context.window = window
-    window.selectedRow = backendFunction("rowData", "c, kind", context, launcher)(backend.decorated("omarchy:system.reboot"), "item")
-    backendFunction("perform", "actionId, index", context, launcher)("open")
+    const activate = h.select("omarchy:system.reboot", altHeld)
+    assert.equal(activate().confirm.title, altHeld ? "Restart to Firmware Setup" : "Restart")
+    assert.equal(activate.confirm().close, true)
   }
-  assert.deepEqual(sent.map(d => d.id), ["omarchy:system.reboot", "omarchy:system.firmware"])
-  assert.deepEqual(commands, ["omarchy-system reboot", "omarchy-system firmware"])
-  assert.equal(RootSearch.confirmationFor(sent[0].id, "open").title, "Restart")
-  assert.equal(RootSearch.confirmationFor(sent[1].id, "open").title, "Restart to Firmware Setup")
-  // A stand-in that changed after the row was shown is refused, as any row is.
-  candidates = RootSearch.menuCandidates(altTree({ "system.firmware": { label: "Reboot to BIOS", action: "changed" } }), {}, {}, deps)
-  assert.throws(() => perform(sent[1]), /Unknown command/)
-  // Alt with any action but open (Alt+Shift+D hides the row) acts on the row.
-  const window = { altHeld: true, actionPanelOpen: false, t: text => text, query: "", request: data => sent.push(data) }
-  context.window = window
-  window.selectedRow = backendFunction("rowData", "c, kind", context, launcher)(backend.decorated("omarchy:system.reboot"), "item")
-  backendFunction("perform", "actionId, index", context, launcher)("disable")
-  assert.equal(sent.at(-1).id, "omarchy:system.reboot")
+  assert.deepEqual(h.commands, ["omarchy-system reboot", "omarchy-system firmware"])
+  assert.deepEqual(h.visits.map(v => v.id), ["omarchy:system.reboot", "omarchy:system.firmware"])
+  const stale = h.select("omarchy:system.reboot", true)
+  h.changeTree(altTree({ "system.firmware": { label: "Reboot to BIOS", action: "changed" } }), false)
+  assert.throws(stale, /Unknown command/)
+  // Alt+Shift+D still disables the base row.
+  h.select("omarchy:system.reboot", true)("disable")
+  assert.equal(h.preferences["omarchy:system.reboot"].enabled, false)
+  assert.equal(h.preferences["omarchy:system.firmware"], undefined)
 })
+
+test("Disable Command removes the stand-in from the base row and Undo restores it", () => {
+  const candidates = RootSearch.menuCandidates(altTree(), { when: { "system.firmware": true } }, {}, deps)
+  const ctx = { commands: {}, nowMs: 0 }
+  const base = sections => sections.flatMap(s => s.rows).find(r => r.candidate.id === "omarchy:system.reboot").candidate
+  for (const sections of [
+    () => RootSearch.submenuSections(candidates, "system", "", ctx, deps),
+    () => RootSearch.rootSections(candidates, "reboot", ctx, deps)
+  ]) {
+    ctx.commands["omarchy:system.firmware"] = { enabled: false }
+    assert.ok(!base(sections()).alt)
+    delete ctx.commands["omarchy:system.firmware"]
+    assert.equal(base(sections()).alt.id, "omarchy:system.firmware")
+  }
+  const h = harness(altTree(), { when: { "system.firmware": true } })
+  h.select("omarchy:system.firmware")("disable")
+  assert.throws(() => h.open("omarchy:system.firmware"), /Unknown command/)
+  const activate = h.select("omarchy:system.reboot", true)
+  assert.equal(activate().confirm.title, "Restart")
+  activate.confirm()
+  assert.deepEqual(h.commands, ["omarchy-system reboot"])
+})
+
+for (const revocation of ["disable base", "disable stand-in", "base parent hidden", "stand-in parent disabled", "remove alt"]) {
+  test("Alt activation and pending confirmation recheck eligibility: " + revocation, () => {
+    const extra = {
+      source: { when: "show-source" }, target: { disabled: "block-target" },
+      "system.reboot": { ...v46System["system.reboot"], parent: "source" },
+      "system.firmware": { ...v46System["system.firmware"], parent: "target" }
+    }
+    for (const pendingConfirmation of [false, true]) {
+      const guards = { when: { source: true, "system.firmware": true }, disabled: { target: false } }
+      const h = harness(altTree(extra), guards)
+      const activate = h.select("omarchy:system.reboot", true)
+      if (pendingConfirmation) assert.equal(activate().confirm.title, "Restart to Firmware Setup")
+      if (revocation === "disable base") h.preferences["omarchy:system.reboot"] = { enabled: false }
+      if (revocation === "disable stand-in") h.preferences["omarchy:system.firmware"] = { enabled: false }
+      if (revocation === "base parent hidden") guards.when.source = false
+      if (revocation === "stand-in parent disabled") guards.disabled.target = true
+      const next = revocation === "remove alt" ? { ...extra, "system.reboot": { ...extra["system.reboot"], alt: "" } } : extra
+      if (!revocation.startsWith("disable ")) h.changeTree(altTree(next), true)
+      assert.throws(pendingConfirmation ? activate.confirm : activate, /Unknown command/)
+      assert.deepEqual(h.commands, [])
+      assert.deepEqual(h.visits, [])
+    }
+  })
+}

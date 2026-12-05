@@ -189,7 +189,10 @@ function isVisible(tree, guards, id) {
   var current = id
   while (current && current !== "root" && tree.items[current] && !seen[current]) {
     seen[current] = true
-    if (guards && guards.when && guards.when[current] === false) return false
+    var visible = guards && guards.when && guards.when[current]
+    if (visible === false || (tree.items[current].when && visible !== true)) return false
+    // Until the batch answers, a disabled guard cannot authorize a row or its children.
+    if (tree.items[current].disabled && typeof (guards && guards.disabled && guards.disabled[current]) !== "boolean") return false
     current = tree.items[current].parent
   }
   return true

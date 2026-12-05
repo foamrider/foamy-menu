@@ -1512,13 +1512,10 @@ ShellRoot {
         var append = function (word) {
           return "printf '%s\\n' " + word + " >> " + test.altLog
         }
-        menuExtension.setText(JSON.stringify({
+        var extension = {
           "setup.shortcut": {
             label: "New shortcut",
             target: "update"
-          },
-          "system.firmware": {
-            when: "true"
           },
           "alttest": {
             label: "Alt Test"
@@ -1554,12 +1551,18 @@ ShellRoot {
             disabled: "true",
             action: append("disabled")
           }
-        }))
+        }
+        if (Quickshell.env("FOAMY_HOST") === "4.6")
+          extension["system.firmware"] = {
+            when: "true"
+          }
+        menuExtension.setText(JSON.stringify(extension))
         break
       case 69:
-        // Wait for the guards: before they report, a stand-in counts as shown.
+        // Only the 4.6 stock menu attaches firmware to Reboot.
+        var stockFirmware = Quickshell.env("FOAMY_HOST") !== "4.5"
         var byId = backend.candidatesById
-        if (test.waitFor(!!byId["omarchy:alttest.base"] && !!byId["omarchy:alttest.base"].alt && !!byId["omarchy:system.reboot"] && !!byId["omarchy:system.reboot"].alt && !byId["omarchy:alttest.hidden"] && !!byId["omarchy:alttest.guarded"] && !byId["omarchy:alttest.guarded"].alt && !!byId["omarchy:alttest.blocked"] && !byId["omarchy:alttest.blocked"].alt))
+        if (test.waitFor(!!byId["omarchy:alttest.base"] && !!byId["omarchy:alttest.base"].alt && !!byId["omarchy:system.reboot"] && (!!byId["omarchy:system.reboot"].alt === stockFirmware) && !byId["omarchy:alttest.hidden"] && !!byId["omarchy:alttest.guarded"] && !byId["omarchy:alttest.guarded"].alt && !!byId["omarchy:alttest.blocked"] && !byId["omarchy:alttest.blocked"].alt))
           break
         view.popToRoot()
         view.toast = null
@@ -1643,6 +1646,19 @@ ShellRoot {
         break
       case 80:
         // Omarchy's Reboot: Alt asks about the firmware restart it runs.
+        if (Quickshell.env("FOAMY_HOST") === "4.5") {
+          test.openMenuRow("system", "omarchy:system.reboot")
+          ev.keyClick(Qt.Key_Return, Qt.AltModifier, -1)
+          test.check(!!view.alert && view.alert.payload.id === "omarchy:system.reboot", "4.5 Reboot has no alternate action")
+          ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+          break
+        }
+        test.openMenuRow("system", "omarchy:system.reboot")
+        key(Qt.Key_K, Qt.ControlModifier)
+        test.check(view.actionPanelOpen, "Actions opens for Reboot")
+        ev.keyClick(Qt.Key_Return, Qt.AltModifier, -1)
+        test.check(!!view.alert && view.alert.payload.id === "omarchy:system.reboot", "Run in Actions confirms the displayed base command even with Alt held")
+        ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
         var firmware = backend.candidatesById["omarchy:system.firmware"].title
         var reboot = backend.candidatesById["omarchy:system.reboot"].title
         test.openMenuRow("system", "omarchy:system.reboot")

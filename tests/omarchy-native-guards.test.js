@@ -7,13 +7,14 @@ const vm = require("node:vm")
 const { spawnSync } = require("node:child_process")
 const { fileURLToPath, pathToFileURL } = require("node:url")
 const OmarchyMenu = require("../core/OmarchyMenu.js")
+const RootSearch = require("../core/RootSearch.js")
 const { isolatedQs } = require("./qs-sandbox.js")
 
 const sourcePath = path.join(__dirname, "../services/OmarchyMenuSource.qml")
 const text = fs.readFileSync(sourcePath, "utf8")
 // Guard maps have no prototype; compare their entries.
 const guardValues = (g) => ({ when: { ...g.when }, checked: { ...g.checked }, disabled: { ...g.disabled } })
-const methods = ["createGuardCompiler", "guardItems", "compileGuards", "guardKeys", "finishGuards", "bounded", "refresh"]
+const methods = ["createGuardCompiler", "guardItems", "compileGuards", "guardKeys", "finishGuards", "bounded", "refresh", "rebuild"]
 
 // QML block sample: "  function refresh() {\n  }". With `from`, the first
 // block after that text.
@@ -292,6 +293,48 @@ test("exit zero with missing or malformed rows retains previous guards", () => {
   empty.exit(0, 0, "")
   assert.equal(empty.source.guards, previous)
 })
+
+for (const owner of ["base", "variant", "baseParent", "variantParent"]) {
+  for (const guard of ["when", "disabled"]) {
+    test("Alt waits for the new tree's " + guard + " guard on " + owner, () => {
+      const h = harness()
+      const menu = {
+        base: { parent: "baseParent", action: "a", alt: "variant" },
+        variant: { parent: "variantParent", action: "b" },
+        baseParent: {}, variantParent: {},
+        plain: { action: "c", alt: "other" }, other: { action: "d", checked: "true" }
+      }
+      const passed = owner + (guard === "when" ? ":w:1" : ":d:0") + "\nother:c:1\n"
+      function rebuild(expression) {
+        menu[owner][guard] = expression
+        h.source.defaultItems = OmarchyMenu.parse(JSON.stringify(menu)).items
+        h.source.rebuild()
+      }
+      function offered() {
+        const rows = RootSearch.menuCandidates(h.source.tree, h.source.guards, {}, { OmarchyMenu })
+        assert.equal(rows.find(c => c.menuId === "plain").alt.id, "omarchy:other")
+        return !!rows.find(c => c.menuId === "base")?.alt
+      }
+      rebuild("old-check")
+      assert.equal(offered(), false, "first load")
+      h.exit(0, 0, passed)
+      assert.equal(offered(), true)
+      h.source.refresh()
+      rebuild("new-check")
+      assert.equal(offered(), false, "the previous tree's grant")
+      h.exit(0, 0, passed)
+      assert.equal(offered(), false, "late success for the old tree")
+      h.exit(1)
+      assert.equal(offered(), false, "failed refresh")
+      h.source.refresh()
+      h.exit(0, 0, "other:c:1\n")
+      assert.equal(offered(), false, "incomplete refresh")
+      h.source.refresh()
+      h.exit(0, 0, passed)
+      assert.equal(offered(), true, "successful retry")
+    })
+  }
+}
 
 test("a response for an old tree is discarded and the current tree is refreshed", () => {
   const h = harness()

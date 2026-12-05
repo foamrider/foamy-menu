@@ -19,11 +19,7 @@ Item {
   property string catalogFrom: ""
   readonly property string catalogPath: FoamyI18n.language !== "en" ? source.omarchyPath + "/default/i18n/" + FoamyI18n.language + "/menu.json" : ""
   property var tree: OmarchyMenu.buildTree([], [])
-  property var guards: ({
-      when: {},
-      checked: {},
-      disabled: {}
-    })
+  property var guards: OmarchyMenu.parseGuardOutput("")
   property var providerItems: ({})
   property bool loading: guardProc.running || providerProc.running
   property int revision: 0
@@ -143,6 +139,8 @@ Item {
         kept[id] = source.providerItems[id]
     }
     source.providerItems = kept
+    // A reused id can have a new condition or parent. Only this tree can grant it.
+    source.guards = OmarchyMenu.parseGuardOutput("")
     source.tree = tree
     source.revision++
     source.refresh()

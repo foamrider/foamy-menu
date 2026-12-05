@@ -109,6 +109,10 @@ function findAppWindow(clients, keys) {
 
 function menuCandidate(tree, item, guards, deps) {
   var crumbs = deps.OmarchyMenu.breadcrumb(tree, item.id)
+  var parents = deps.OmarchyMenu.ancestors(tree, item.id)
+  function disabled(id) {
+    return guards && guards.disabled && guards.disabled[id] === true
+  }
   var target = item.kind === "link" ? tree.items[item.target] : null
   var keywords = item.aliases.map(words).filter(function(k) { return k })
   if (item.title && item.title !== item.label) keywords.push(item.title)
@@ -124,14 +128,14 @@ function menuCandidate(tree, item, guards, deps) {
     keywords: keywords,
     typeLabel: item.kind === "action" && item.provider !== "apps" ? "Command" : "Menu",
     menuId: item.id,
-    menuAncestors: deps.OmarchyMenu.ancestors(tree, item.id),
+    menuAncestors: parents,
     action: item.action,
     target: item.target,
     provider: item.provider,
     glyph: item.icon,
     glyphFont: item.iconFont,
     checked: !!(item.isCurrent || (guards && guards.checked && guards.checked[item.id])),
-    disabled: !!(guards && guards.disabled && guards.disabled[item.id]),
+    disabled: !!disabled(item.id) || parents.some(disabled),
     rootSearch: { when: crumbs.length === 0 ? "always" : "searching" }
   }
 }
@@ -202,6 +206,7 @@ function menuCandidates(tree, guards, providerItems, deps) {
 function decorate(candidate, ctx, deps) {
   var out = {}
   for (var k in candidate) out[k] = candidate[k]
+  if (out.alt && !isEnabled(out.alt, ctx)) delete out.alt
   var settings = (ctx.commands && ctx.commands[candidate.id]) || {}
   var visits = (ctx.frecency && ctx.frecency[candidate.id]) || null
   out.alias = settings.alias ? String(settings.alias).toLowerCase() : ""
@@ -757,6 +762,7 @@ if (typeof module !== "undefined") {
     historyCandidate: historyCandidate,
     historySections: historySections,
     decorate: decorate,
+    isEnabled: isEnabled,
     rootSections: rootSections,
     submenuSections: submenuSections,
     appGridSections: appGridSections,
