@@ -6,6 +6,6 @@ crate search
 binary foamy-menu-search
 toolchain 1.99.1
 kit 0.18.1
-source 451bc33cb0e4cd70bf9e9edca1eb1b05b831e3fa1549d84a69a1a4586f4e1d32
-4ea00a109aa12d28c6f02ec9f3b4f2a8d0b5cd3c36f475fb72f85f3a1dfb05b7  bin/aarch64/foamy-menu-search
-6766a64e6068a1d7514f024693dfb7b69fca74dd3d4281543eb5dc0ac595f3bb  bin/x86_64/foamy-menu-search
+source cbedf21446097901387e4ab2884497e6f4233e9b6925bda25235fe29299ba922
+cf6664b411d7f3041f6730f81380a3775dfea1f01e7cfa534bb7c4cbf4c30d46  bin/aarch64/foamy-menu-search
+200f230bdf72f3b4b8f1a93ee1ed5beed6279e96c07a2ce7745c95f5b787c100  bin/x86_64/foamy-menu-search

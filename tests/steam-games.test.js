@@ -90,7 +90,11 @@ test("items carry an icon and a cover: absolute paths, or an icon name for the i
   assert.deepEqual(list.scope.source.items, [{ title: "a", value: "a", subtitle: "", icon: "/i.png" }])
   const steam = steamWith({ steamGames: true })
   const c = Scopes.itemCandidate(steam, Scopes.parseOutput(out)[0])
-  assert.deepEqual([c.image, c.cover, c.fallbackIcon, c.glyph], ["/art/1.ico", "/art/1 cover.jpg", "steam", steam.icon])
+  assert.deepEqual([c.image, c.cover, c.steamIconPath, c.steamCoverPath, c.fallbackIcon, c.glyph],
+    ["", "", "/art/1.ico", "/art/1 cover.jpg", "steam", steam.icon])
+  const ordinary = Scopes.itemCandidate(list.scope, { title: "Picture", value: "picture", icon: "/custom/icon.png", cover: "/custom/cover.png" })
+  assert.deepEqual([ordinary.image, ordinary.cover, ordinary.steamIconPath, ordinary.steamCoverPath],
+    ["/custom/icon.png", "/custom/cover.png", "", ""])
 })
 
 test("image URLs: .ico through the icon provider (largest size), files encoded", () => {
@@ -121,9 +125,13 @@ const HASH_B = "e033e23c29a192a17c16a7645a2b423ac64ff447"
 function appinfo(apps) {
   const parts = [Buffer.from([0x28, 0x44, 0x56, 0x07, 1, 0, 0, 0])]
   const cstr = (s) => Buffer.concat([Buffer.from(s, "utf8"), Buffer.from([0])])
-  for (const [appid, fields] of apps) {
+  for (const [appid, fields, innerId] of apps) {
+    const inner = Buffer.alloc(4)
+    if (innerId !== undefined) inner.writeUInt32LE(innerId)
     const kv = Buffer.concat([
-      Buffer.from([0x00]), cstr("appinfo"), Buffer.from([0x00]), cstr("common"),
+      Buffer.from([0x00]), cstr("appinfo"),
+      ...(innerId === undefined ? [] : [Buffer.from([0x02]), cstr("appid"), inner]),
+      Buffer.from([0x00]), cstr("common"),
       ...Object.entries(fields).flatMap(([k, v]) => [Buffer.from([0x01]), cstr(k), cstr(v)]),
       Buffer.from([0x08, 0x08, 0x08])
     ])
@@ -182,8 +190,8 @@ function makeSteam() {
     fs.writeFileSync(file, data)
     return file
   }
-  const manifest = (appid, name) => write(`steamapps/appmanifest_${appid}.acf`,
-    `"AppState"\n{\n\t"appid"\t\t"${appid}"\n\t"name"\t\t"${name}"\n\t"StateFlags"\t\t"4"\n}\n`)
+  const manifest = (appid, name, installdir = "") => write(`steamapps/appmanifest_${appid}.acf`,
+    `"AppState"\n{\n\t"appid"\t\t"${appid}"\n\t"name"\t\t"${name}"\n\t"installdir"\t\t"${installdir}"\n\t"StateFlags"\t\t"4"\n}\n`)
   write("steamapps/libraryfolders.vdf", `"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"${steam}"\n\t}\n}\n`)
   manifest(548430, "Deep Rock Galactic")
   manifest(8930, "Sid Meier's Civilization V")
@@ -200,7 +208,7 @@ function makeSteam() {
     capsule: write(`appcache/librarycache/548430/${HASH_B}/library_capsule.jpg`, "jpg"),
     cover: write("appcache/librarycache/8930/library_600x900.jpg", "jpg")
   }
-  return { home, steam, art }
+  return { home, steam, art, manifest, write }
 }
 
 test("the Steam Games scope runs the bundled helper's steam-games, as FoamyNative launches it", { skip }, () => {
@@ -224,6 +232,76 @@ test("the Steam Games scope runs the bundled helper's steam-games, as FoamyNativ
     } finally {
       fs.rmSync(empty, { recursive: true, force: true })
     }
+  } finally {
+    fs.rmSync(fixture.home, { recursive: true, force: true })
+  }
+})
+
+test("placeholder manifests get local titles in the Games grid and root search with the same launch IDs", { skip }, () => {
+  const fixture = makeSteam()
+  try {
+    fixture.manifest(252950, "appid_252950", "rocketleague")
+    fixture.manifest(736820, "appid_736820", "Knights of Honor II")
+    fixture.manifest(73, "appid_73", "Local Title")
+    fixture.write("appcache/appinfo/appinfo_83.vdf", shard([
+      [252950, { type: "Game", name: "Rocket League" }],
+      [73, { name: "appid_73" }],
+      [548430, { name: "Other spelling" }]
+    ]))
+    fixture.write("appcache/appinfo.vdf", appinfo([[736820, { name: "Knights of Honor II: Sovereign" }]]))
+    const out = execFileSync(helper.argv[0], [...helper.argv.slice(1), "steam-games"], {
+      env: { HOME: fixture.home, PATH: process.env.PATH }, encoding: "utf8", timeout: 10000
+    })
+    const steam = steamWith({ steamGames: true })
+    const items = Scopes.parseOutput(out)
+    const grid = RS.scopeSections(items.map((i) => Scopes.itemCandidate(steam, i)), "", ctx, deps, "Games", true)
+    assert.deepEqual(grid[0].rows.map((r) => r.candidate.title), [
+      "Deep Rock Galactic", "Knights of Honor II: Sovereign", "Local Title", "Rocket League", "Sid Meier's Civilization V"
+    ])
+    const candidates = items.map((i) => Scopes.rootItemCandidate(steam, i))
+    for (const [query, id] of [["rocket", "252950"], ["sovereign", "736820"]]) {
+      const result = RS.rootSections(candidates, query, ctx, deps)[0].rows[0].candidate
+      assert.equal(result.id, `scope-item:steam:${id}`)
+      assert.deepEqual(Scopes.fill(steam.open, result.value, root), ["uwsm-app", "--", "xdg-open", `steam://rungameid/${id}`])
+    }
+  } finally {
+    fs.rmSync(fixture.home, { recursive: true, force: true })
+  }
+})
+
+for (const [label, id, title, inner, expected] of [
+  ["exact UTF-16 limit", 7, "🚀".repeat(256), 7, "🚀".repeat(256)],
+  ["over the UTF-16 limit", 8, "🚀".repeat(257), 8, "Installed Game"],
+  ["another game's catalog entry", 9, "Other Game", 7, "Installed Game"]
+]) {
+  test("a launchable Steam row survives " + label, { skip }, () => {
+    const fixture = makeSteam()
+    try {
+      fixture.manifest(id, "appid_" + id, "Installed Game")
+      fixture.write("appcache/appinfo.vdf", appinfo([[id, { name: title }, inner]]))
+      const output = execFileSync(helper.argv[0], [...helper.argv.slice(1), "steam-games"], {
+        env: { HOME: fixture.home, PATH: process.env.PATH }, encoding: "utf8", timeout: 10000
+      })
+      const item = Scopes.parseOutput(output).find((row) => row.value === String(id))
+      assert.equal(item?.title, expected)
+      assert.equal(Scopes.fill(steamWith({ steamGames: true }).open, item.value, root).at(-1), "steam://rungameid/" + id)
+    } finally {
+      fs.rmSync(fixture.home, { recursive: true, force: true })
+    }
+  })
+}
+
+test("a linked client icon leaves the game's regular cached icon available", { skip }, () => {
+  const fixture = makeSteam()
+  try {
+    const fallback = path.join(fixture.steam, "appcache/librarycache/548430", HASH_B + ".jpg")
+    fs.copyFileSync(fixture.art.small, fallback)
+    fs.unlinkSync(fixture.art.ico)
+    fs.symlinkSync(fallback, fixture.art.ico)
+    const out = execFileSync(helper.argv[0], [...helper.argv.slice(1), "steam-games"], {
+      env: { HOME: fixture.home, PATH: process.env.PATH }, encoding: "utf8", timeout: 10000
+    })
+    assert.equal(Scopes.parseOutput(out)[0].icon, fs.realpathSync(fallback))
   } finally {
     fs.rmSync(fixture.home, { recursive: true, force: true })
   }

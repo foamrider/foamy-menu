@@ -85,6 +85,40 @@ ShellRoot {
     }
     return null
   }
+  property bool reusedRow: false
+  property bool reusedGrid: false
+
+  // Observe every source change while the real model updates a live delegate,
+  // including transient bindings between role notifications.
+  function reuseArtwork(delegate, model) {
+    const images = []
+    function collect(item) {
+      if (item.sourceSize !== undefined && item.sourceChanged !== undefined)
+        images.push(item)
+      for (const child of item.children)
+        collect(child)
+    }
+    collect(delegate)
+    const original = Object.assign({}, model.get(delegate.index))
+    const ordinary = Quickshell.env("FOAMY_SCOPE_ART")
+    const seen = []
+    const observe = () => images.forEach(image => seen.push(String(image.source)))
+    for (const image of images)
+      image.sourceChanged.connect(observe)
+    model.set(delegate.index, Object.assign({}, original, {
+      image: ordinary,
+      cover: ordinary,
+      steamIconPath: "",
+      steamCoverPath: ""
+    }))
+    observe()
+    model.set(delegate.index, original)
+    observe()
+    for (const image of images)
+      image.sourceChanged.disconnect(observe)
+    test.check(seen.includes(Scopes.imageUrl(ordinary)), "reused delegate displays ordinary scope artwork")
+    test.check(!seen.some(url => url.includes("/appcache/librarycache/") || url.includes("/steam/games/")), "neither reuse direction opens a Steam path in Qt")
+  }
   // The visible GridView (the Apps or scope grid).
   function findGrid(item) {
     var node = item || view.cardItem
@@ -444,6 +478,8 @@ ShellRoot {
       width: 120
       height: 220
       title: "Tall Cover"
+      steamCoverPath: ""
+      steamIconPath: ""
       iconName: ""
       favorite: false
       image: ""
@@ -961,8 +997,17 @@ ShellRoot {
         view.setQuery("deep rock")
         break
       case 32:
-        if (test.waitFor(!view.searchPending && view.selectedRow && view.selectedRow.itemId === "scope-item:steam:548430"))
+        const gameRow = test.rowItem("scope-item:steam:548430")
+        const gameIcon = gameRow && test.findItem(node => node.status === Image.Ready && node.sourceSize !== undefined, gameRow)
+        if (test.waitFor(!view.searchPending && view.selectedRow && view.selectedRow.itemId === "scope-item:steam:548430" && gameIcon))
           break
+        if (test.probes && !test.reusedRow) {
+          test.reusedRow = true
+          test.reuseArtwork(gameRow, gameRow.ListView.view.model)
+          test.stage--
+          break
+        }
+        test.check(String(gameIcon.source).startsWith("data:image/bmp;base64,"), "the search result displays a normalized game icon")
         test.check(view.selectedRow.subtitle === "Steam" && view.selectedRow.typeLabel === test.said("Game", "Spill"), "with the switch on, games are found from the root search, like apps")
         test.capture("games-root", function () {
           view.setQuery("steam")
@@ -974,15 +1019,22 @@ ShellRoot {
         test.check(view.gridView && view.coverGrid, "Games is a grid of covers")
         test.check(!test.findTag(), "a grid scope shows no tag, as Apps doesn't")
         test.check(view.placeholder === test.said("Search games…", "Søk etter spill…"), "Games placeholder")
-        if (test.waitFor(view.selectedRow && view.selectedRow.title === "Deep Rock Galactic"))
-          break
-        test.check(/\/library_600x900\.jpg$/.test(view.selectedRow.cover) && /\.jpg$/.test(view.selectedRow.image), "a game carries its cover and icon")
         var cell = test.findCell(view.selectedIndex)
-        if (test.waitFor(cell && cell.coverStatus === Image.Ready))
+        const otherCell = test.findCell(view.nthItem(2))
+        const otherArt = otherCell && test.findItem(node => node.sourceSize !== undefined && node.status === Image.Ready && (otherCell.hasCover || String(node.source).startsWith("data:image/bmp;base64,")), otherCell)
+        if (test.waitFor(view.selectedRow && view.selectedRow.title === "Deep Rock Galactic" && cell && cell.coverStatus === Image.Ready && otherArt))
           break
-        test.check(cell.covers && cell.hasCover, "the cover art shows in the grid")
+        if (test.probes && !test.reusedGrid) {
+          test.reusedGrid = true
+          test.reuseArtwork(cell, test.findGrid().model)
+          test.reuseArtwork(otherCell, test.findGrid().model)
+          test.stage--
+          break
+        }
+        test.check(/\/library_600x900\.jpg$/.test(view.selectedRow.steamCoverPath) && /\.jpg$/.test(view.selectedRow.steamIconPath), "a game carries its cover and icon")
+        test.check(cell.covers && cell.hasCover && test.findItem(node => node.status === Image.Ready && String(node.source).startsWith("data:image/bmp;base64,"), cell), "the grid displays a normalized cover")
         test.plainTexts("the cover grid")
-        test.check(view.nthItem(2) >= 0 && test.findCell(view.nthItem(2)) && !test.findCell(view.nthItem(2)).hasCover, "a game without a cover shows its icon on a tile")
+        test.check(!otherCell.hasCover && String(otherArt.source).startsWith("data:image/bmp;base64,"), "a rejected cover falls back to the game's normalized icon")
         var flick = test.findGrid()
         flick.contentY = 40
         view.select(view.nthItem(1), true)

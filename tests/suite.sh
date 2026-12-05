@@ -50,6 +50,7 @@ elif [[ ! -f $kit/preview/harness.py ]]; then
   status=1
 else
   run python3 -I tests/runtime.py
+  run python3 -I tests/steam-art.py
   run python3 -I tests/launcher.py
   run python3 -I tests/app-focuser.py
   run python3 -I tests/json-store.py
