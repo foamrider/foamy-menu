@@ -62,6 +62,10 @@ ShellRoot {
   // Types a query in the open view and runs the stage again, once the
   // search settles (backend.loading holds the timer until it does).
   property string asked: ""
+  // The row a popup held at the root (the overlay stages).
+  property string heldId: ""
+  // The launch file's length before an overlay stage runs an action.
+  property int launchedBefore: 0
   function ask(query) {
     test.asked = query
     view.setQuery(query)
@@ -304,6 +308,57 @@ ShellRoot {
     return test.findItem(function (node) {
       return node.textFormat !== undefined && node.text === text
     }) !== null
+  }
+  // The popups drawn over the card, by what they list: "actions" (a row's
+  // Actions), "filter" (the root filter), "toast" (the toast's actions) and
+  // "about" (About), sorted and joined with "|"; "" when none is.
+  function openPanels() {
+    var found = []
+    var walk = function (node) {
+      if (!node.visible)
+        return
+      if (node.visibleActions !== undefined) {
+        var first = node.actions.length ? node.actions[0] : null
+        found.push(first && first.section === "filter" ? "filter" : first && first.section === "toast" ? "toast" : "actions")
+      } else if (node.rows !== undefined && node.zoom !== undefined && Array.isArray(node.rows))
+        found.push("about")
+      for (var i = 0; i < node.children.length; i++)
+        walk(node.children[i])
+    }
+    walk(view.cardItem)
+    return found.sort().join("|")
+  }
+  // The open Actions panel's action ids (empty when it is closed).
+  function shownActionIds() {
+    var panel = test.findItem(function (node) {
+      return node.visibleActions !== undefined && node.actions.length > 0 && node.actions[0].section !== "filter" && node.actions[0].section !== "toast"
+    })
+    return panel ? panel.actions.map(function (a) {
+      return a.id
+    }) : []
+  }
+  function actionIdsFor(id) {
+    var r = backend.callSync("rootSearch.getActions", {
+      id: id
+    })
+    return r.ok ? r.data.map(function (a) {
+      return a.id
+    }) : []
+  }
+  // A pointer moving across a row: the first sample only primes the
+  // launcher's PointerMoveGate, a later one past its threshold moves.
+  function hover(item) {
+    for (var step = 0; step < 3; step++)
+      ev.mouseMove(item, item.width / 2 + step * 4, item.height / 2, -1, Qt.NoButton, Qt.NoModifier)
+  }
+  // A click on the header's root filter button (the "▾" in it).
+  function clickRootFilter() {
+    var arrow = test.findItem(function (node) {
+      return node.textFormat !== undefined && node.text === "▾"
+    })
+    test.check(arrow !== null, "the root filter button is shown")
+    if (arrow)
+      ev.mouseClick(arrow, arrow.width / 2, arrow.height / 2, Qt.LeftButton, Qt.NoModifier, -1)
   }
   // Opens the launcher on an Omarchy submenu with a row selected; the keys
   // reach it once prepare() gives keyCatcher focus, a tick later.
@@ -558,11 +613,11 @@ ShellRoot {
         })
         break
       case 3:
-        test.check(view.actionPanelOpen, "Ctrl+K opens action panel")
+        test.check(view.overlay.kind === "actions", "Ctrl+K opens action panel")
         test.plainTexts("the action panel")
         test.capture("actions", function () {
           key(Qt.Key_Escape)
-          test.check(!view.actionPanelOpen && menu.opened, "Escape closes panel without closing launcher")
+          test.check(view.overlay.kind !== "actions" && menu.opened, "Escape closes panel without closing launcher")
           key(Qt.Key_Return)
         })
         break
@@ -873,7 +928,7 @@ ShellRoot {
         test.check(iconRatio >= 4.5, "a failure toast's icon reads on the footer: " + (failureIcon ? failureIcon.color + ", " + iconRatio.toFixed(2) + ":1" : "not shown"))
         test.check(footerGap >= 0, "a long failure toast and its Ctrl T end before the footer's actions (gap " + footerGap + " px)")
         key(Qt.Key_K, Qt.ControlModifier)
-        test.check(view.actionPanelOpen && view.actions.some(function (a) {
+        test.check(view.overlay.kind === "actions" && view.overlay.actions.some(function (a) {
           return a.id === "reset-setting"
         }), "a changed setting offers Reset to Default")
         key(Qt.Key_Escape)
@@ -1537,7 +1592,7 @@ ShellRoot {
         })
         test.select("omarchy:setup.shortcut")
         key(Qt.Key_K, Qt.ControlModifier)
-        test.check(view.actionPanelOpen && view.selectedRow.title === "Old shortcut", "Actions holds the selected shortcut")
+        test.check(view.overlay.kind === "actions" && view.selectedRow.title === "Old shortcut", "Actions holds the selected shortcut")
         menuExtension.setText(JSON.stringify({
           "setup.shortcut": {
             label: "New shortcut",
@@ -1549,7 +1604,7 @@ ShellRoot {
         if (test.waitFor(backend.candidatesById["omarchy:setup.shortcut"]?.target === "update"))
           break
         key(Qt.Key_Return)
-        test.check(!view.actionPanelOpen && view.view.menuId === "setup" && view.toast && view.toast.style === "failure" && view.toast.title.indexOf("omarchy:setup.shortcut") >= 0, "Enter refuses the held shortcut after its target changes")
+        test.check(view.overlay.kind !== "actions" && view.view.menuId === "setup" && view.toast && view.toast.style === "failure" && view.toast.title.indexOf("omarchy:setup.shortcut") >= 0, "Enter refuses the held shortcut after its target changes")
         test.check(view.selectedRow && view.selectedRow.title === "New shortcut", "the launcher offers the updated shortcut after refusal")
         test.capture("updated-shortcut", function () {
           key(Qt.Key_Return)
@@ -1712,7 +1767,7 @@ ShellRoot {
         }
         test.openMenuRow("system", "omarchy:system.reboot")
         key(Qt.Key_K, Qt.ControlModifier)
-        test.check(view.actionPanelOpen, "Actions opens for Reboot")
+        test.check(view.overlay.kind === "actions", "Actions opens for Reboot")
         ev.keyClick(Qt.Key_Return, Qt.AltModifier, -1)
         test.check(!!view.alert && view.alert.payload.id === "omarchy:system.reboot", "Run in Actions confirms the displayed base command even with Alt held")
         ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
@@ -1750,6 +1805,132 @@ ShellRoot {
         })
         break
       case 81:
+        // Moving the pointer under Actions keeps the displayed command selected.
+        launched.reload()
+        test.launchedBefore = launched.text().length
+        test.openMenuRow("alttest", "omarchy:alttest.base")
+        ev.keyClick(Qt.Key_K, Qt.ControlModifier, -1)
+        test.check(test.openPanels() === "actions" && test.shownActionIds().join() === test.actionIdsFor("omarchy:alttest.base").join(), "Ctrl+K lists Alt Base's actions")
+        var guardedRow = test.rowItem("omarchy:alttest.guarded")
+        test.hover(guardedRow)
+        test.check(view.selectedRow.itemId === "omarchy:alttest.base", "hover on another row leaves Actions on Alt Base")
+        ev.keyClick(Qt.Key_Return, Qt.NoModifier, -1)
+        test.check(!launcher.opened && test.openPanels() === "", "Enter in Actions runs an action and closes the launcher")
+        break
+      case 82:
+        launched.reload()
+        if (test.waitFor(launched.text().length > test.launchedBefore))
+          break
+        test.check(launched.text().slice(test.launchedBefore) === "base\n", "Actions ran the displayed Alt Base command: " + JSON.stringify(launched.text().slice(test.launchedBefore)))
+        menu.open('{"menu":"root"}')
+        view.popToRoot()
+        break
+      case 83:
+        if (test.waitFor(view.atRoot && !view.searchPending))
+          break
+        // Actions, then the root filter by pointer: one popup at a time.
+        view.select(view.nthItem(1))
+        var held = view.selectedRow.itemId
+        test.heldId = held
+        ev.keyClick(Qt.Key_K, Qt.ControlModifier, -1)
+        test.check(test.openPanels() === "actions", "Ctrl+K opens Actions at the root")
+        test.clickRootFilter()
+        test.check(test.openPanels() === "filter" && view.selectedRow.itemId === held, "a click on the root filter closes Actions and opens the filter list, keeping the selection")
+        test.capture("filter-replaces-actions", function () {
+          // Keys go to the filter list: Ctrl+K opens no Actions over it.
+          ev.keyClick(Qt.Key_K, Qt.ControlModifier, -1)
+          test.check(test.openPanels() === "filter", "Ctrl+K opens nothing over the filter list")
+          // The filter that leaves the held row out, by keys: All, Applications, Commands.
+          var app = backend.candidatesById[held] && backend.candidatesById[held].type === "application"
+          ev.keyClick(Qt.Key_Down, Qt.NoModifier, -1)
+          if (app)
+            ev.keyClick(Qt.Key_Down, Qt.NoModifier, -1)
+          ev.keyClick(Qt.Key_Return, Qt.NoModifier, -1)
+          test.check(view.rootFilter === (app ? "commands" : "applications") && test.openPanels() === "", "choosing a filter closes the list")
+        })
+        break
+      case 84:
+        if (test.waitFor(!view.searchPending))
+          break
+        test.check(!!view.selectedRow && view.selectedRow.itemId !== test.heldId, "the new filter selects another row")
+        test.check(test.openPanels() === "" && test.shownActionIds().length === 0, "no Actions panel lists the previous row's actions over the filtered rows")
+        ev.keyClick(Qt.Key_K, Qt.ControlModifier, -1)
+        test.check(test.openPanels() === "actions" && test.shownActionIds().join() === test.actionIdsFor(view.selectedRow.itemId).join(), "Ctrl+K then lists the selected row's actions")
+        // A filter click again replaces Actions; a second click closes the list.
+        test.clickRootFilter()
+        test.check(test.openPanels() === "filter", "the filter list replaces Actions")
+        test.clickRootFilter()
+        test.check(test.openPanels() === "", "a second click closes the filter list")
+        // About, then the filter: About closes.
+        ev.keyClick(Qt.Key_K, Qt.ControlModifier | Qt.ShiftModifier, -1)
+        test.check(test.openPanels() === "about", "Ctrl+Shift+K opens About")
+        test.clickRootFilter()
+        test.check(test.openPanels() === "filter", "the filter list replaces About")
+        ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+        test.check(test.openPanels() === "" && launcher.opened, "Escape closes the filter list and keeps the launcher")
+        // The toast's actions, then the filter: the toast still times out.
+        view.showToast("failure", "Overlay probe")
+        ev.keyClick(Qt.Key_T, Qt.ControlModifier, -1)
+        test.check(test.openPanels() === "toast", "Ctrl+T opens the toast's actions")
+        test.clickRootFilter()
+        test.check(test.openPanels() === "filter" && !!view.toast, "the filter list replaces the toast's actions and keeps the toast")
+        ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+        test.check(test.openPanels() === "", "Escape closes the filter list")
+        break
+      case 85:
+        if (test.waitFor(!view.toast))
+          break
+        test.check(true, "the toast times out after its actions were replaced by the filter list")
+        // The pointer selects a row while nothing is open, and not under
+        // About, which describes the row it opened on.
+        // Drawn rows only: the list keeps pooled delegates for reuse.
+        var drawnRow = function (pick) {
+          return test.findItem(function (node) {
+            return node.showsAlt !== undefined && !node.pooled && node.index >= 0 && node.itemId !== "" && pick(node.itemId)
+          })
+        }
+        var rowA = drawnRow(function (id) {
+          return id === view.selectedRow.itemId
+        })
+        var other = drawnRow(function (id) {
+          return id !== view.selectedRow.itemId
+        })
+        test.check(rowA !== null && other !== null, "two rows are drawn")
+        if (!rowA || !other)
+          break
+        test.hover(other)
+        test.check(view.selectedRow.itemId === other.itemId, "hovering a row selects it")
+        var described = view.selectedRow
+        ev.keyClick(Qt.Key_K, Qt.ControlModifier | Qt.ShiftModifier, -1)
+        test.check(test.openPanels() === "about", "About opens on the hovered row")
+        test.hover(rowA)
+        var info = test.findItem(function (node) {
+          return node.rows !== undefined && node.zoom !== undefined && Array.isArray(node.rows) && node.visibleActions === undefined
+        })
+        test.check(view.selectedRow.itemId === described.itemId && !!info && info.title === described.title, "About keeps its row and title when the pointer moves to another row")
+        test.capture("about-held", function () {
+          ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+          test.check(test.openPanels() === "", "Escape closes About")
+          test.heldId = ""
+          view.popToRoot()
+        })
+        break
+      case 86:
+        test.openMenuRow("alttest", "omarchy:alttest.base")
+        ev.keyClick(Qt.Key_K, Qt.ControlModifier, -1)
+        test.check(test.openPanels() === "actions", "Actions is open before pointer Back")
+        var back = test.findItem(node => node.textFormat !== undefined && node.text === "\uf060")
+        test.check(!!back, "the header Back arrow is visible")
+        if (back)
+          ev.mouseClick(back, back.width / 2, back.height / 2, Qt.LeftButton, Qt.NoModifier, -1)
+        test.check(view.atRoot && test.openPanels() === "", "pointer Back retires the submenu's actions")
+        break
+      case 87:
+        test.openMenuRow("alttest", "omarchy:alttest.base")
+        ev.keyClick(Qt.Key_K, Qt.ControlModifier, -1)
+        test.check(test.openPanels() === "actions", "Actions is open before the run command")
+        var result = launcher.run("omarchy:system")
+        test.check(result.ok && launcher.opened && test.openPanels() === "", "a run command that opens another menu retires the old actions")
         menu.close()
         test.check(!menu.opened, "close dismisses either view")
         var rejected = false
