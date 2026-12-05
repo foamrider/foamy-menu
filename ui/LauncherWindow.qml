@@ -92,8 +92,6 @@ OverlayWindow {
   property var selectedRow: null
   property int searchSerial: 0
   property bool searchPending: false
-  property bool actionPanelOpen: false
-  property var actions: []
   property var toast: null
   property int historyIndex: -1
   // Alt is held: a row with an Omarchy `alt:` stand-in shows and runs it.
@@ -102,15 +100,22 @@ OverlayWindow {
   // launcher does too), where the release would never arrive.
   property bool altHeld: false
 
-  // Ctrl+P root filter (RootSearch.FILTERS), Ctrl+T toast actions,
-  // Ctrl+Shift+K About panel and the confirm alert.
+  // The one popup over the card (setOverlay owns it): kind "" (none),
+  // "actions" (Ctrl+K), "filter" (Ctrl+P, RootSearch.FILTERS), "toast"
+  // (Ctrl+T, the toast's actions) or "about" (Ctrl+Shift+K). Actions and
+  // About describe the row they opened on: they keep its snapshot (row) and
+  // what was read for it (actions, rows), so a selection that moves under
+  // them never changes what they show or run.
+  // The confirm alert is a modal above it, and the toast is the footer's
+  // status, not a popup.
   property string rootFilter: "all"
-  property bool dropdownOpen: false
-  property bool toastPanelOpen: false
-  property bool aboutOpen: false
-  property var aboutRows: []
+  property var overlay: ({
+      kind: ""
+    })
   property var alert: null
-  readonly property bool selectionHeld: window.actionPanelOpen || window.alert !== null
+  // A row-bound popup or the alert keeps the selection: the pointer does not
+  // move it and candidate-list refreshes wait until they close.
+  readonly property bool selectionHeld: !!window.overlay.row || window.alert !== null
   property int heldRevision: 0
 
   onSelectionHeldChanged: {
@@ -192,11 +197,27 @@ OverlayWindow {
     referenceItem: card
   }
 
+  // Opening a popup replaces the open one. The toast's timer stops while
+  // its actions are open and starts again once they close, however they do.
+  function setOverlay(next) {
+    if (next.kind === window.overlay.kind && next.kind === "")
+      return
+    var leavingToast = window.overlay.kind === "toast" && next.kind !== "toast"
+    window.overlay = next
+    if (next.kind === "toast")
+      toastTimer.stop()
+    else if (leavingToast)
+      toastTimer.restart()
+  }
+
+  function closeOverlay() {
+    window.setOverlay({
+      kind: ""
+    })
+  }
+
   function closePopups() {
-    window.actionPanelOpen = false
-    window.dropdownOpen = false
-    window.toastPanelOpen = false
-    window.aboutOpen = false
+    window.closeOverlay()
     window.alert = null
   }
 
@@ -235,6 +256,7 @@ OverlayWindow {
   }
 
   function popToRoot() {
+    window.closePopups()
     window.stack = [
       {
         kind: "root",
@@ -248,6 +270,7 @@ OverlayWindow {
   }
 
   function push(next) {
+    window.closePopups()
     var saved = window.stack.slice()
     saved[saved.length - 1] = Object.assign({}, window.view, {
       query: window.query,
@@ -296,6 +319,7 @@ OverlayWindow {
   function pop() {
     if (window.atRoot)
       return
+    window.closePopups()
     var next = window.stack.slice(0, -1)
     var top = next[next.length - 1]
     window.stack = next
@@ -491,16 +515,19 @@ OverlayWindow {
     return r.ok ? r.data : []
   }
 
+  // index: a clicked row, selected first. Without one, an open Actions
+  // panel runs on the row it lists, else the selected row does.
   function perform(actionId, index, alternate) {
     if (window.searchPending)
       return
-    if (index !== undefined && index >= 0)
+    const clicked = index !== undefined && index >= 0
+    if (clicked)
       window.select(index)
     // Closing Actions can refresh the rows. Dispatch the row the user saw.
-    const row = window.selectedRow
+    const row = !clicked && window.overlay.kind === "actions" ? window.overlay.row : window.selectedRow
     if (!row)
       return
-    window.actionPanelOpen = false
+    window.closeOverlay()
     // With Alt held the row shows its stand-in, so opening it runs the
     // stand-in under its own id: that id picks the confirmation, and its
     // identity is checked as any row's is.
@@ -582,26 +609,36 @@ OverlayWindow {
   }
 
   function toggleActionPanel() {
-    if (window.actionPanelOpen) {
-      window.actionPanelOpen = false
+    if (window.overlay.kind === "actions") {
+      window.closeOverlay()
       return
     }
-    window.actions = window.actionsForSelected().map(function (a) {
+    var actions = window.actionsForSelected().map(function (a) {
       return Object.assign({}, a, {
         title: window.t(a.title)
       })
     })
-    window.actionPanelOpen = window.actions.length > 0
-    if (actionPanel.item)
-      actionPanel.item.filter = ""
+    if (actions.length === 0)
+      return
+    window.setOverlay({
+      kind: "actions",
+      row: window.selectedRow,
+      actions: actions
+    })
+    actionPanel.item.filter = ""
   }
 
+  // The header's filter button opens the list over any other popup.
   function toggleDropdown() {
-    if (window.dropdownOpen || !window.atRoot) {
-      window.dropdownOpen = false
+    if (window.overlay.kind === "filter") {
+      window.closeOverlay()
       return
     }
-    window.dropdownOpen = true
+    if (!window.atRoot)
+      return
+    window.setOverlay({
+      kind: "filter"
+    })
     dropdown.item.filter = ""
     var at = RootSearch.FILTERS.map(function (f) {
       return f.id
@@ -610,7 +647,7 @@ OverlayWindow {
   }
 
   function setRootFilter(id) {
-    window.dropdownOpen = false
+    window.closeOverlay()
     if (window.rootFilter === id)
       return
     window.rootFilter = id
@@ -618,8 +655,8 @@ OverlayWindow {
   }
 
   function toggleAbout() {
-    if (window.aboutOpen || !window.selectedRow) {
-      window.aboutOpen = false
+    if (window.overlay.kind === "about" || !window.selectedRow) {
+      window.closeOverlay()
       return
     }
     var r = window.backend.callSync("rootSearch.getItemInfo", {
@@ -630,26 +667,31 @@ OverlayWindow {
       window.showToast("failure", r.error)
       return
     }
-    window.aboutRows = r.data.map(function (row) {
-      return {
-        label: window.t(row.label),
-        value: row.values ? window.t(row.value, row.values) : row.label === "Type" ? window.t(row.value) : row.value
-      }
+    if (r.data.length === 0)
+      return
+    window.setOverlay({
+      kind: "about",
+      row: window.selectedRow,
+      rows: r.data.map(function (row) {
+        return {
+          label: window.t(row.label),
+          value: row.values ? window.t(row.value, row.values) : row.label === "Type" ? window.t(row.value) : row.value
+        }
+      })
     })
-    window.aboutOpen = r.data.length > 0
   }
 
   function toggleToastPanel() {
-    if (window.toastPanelOpen) {
-      window.toastPanelOpen = false
-      toastTimer.restart()
+    if (window.overlay.kind === "toast") {
+      window.closeOverlay()
       return
     }
     if (!window.toast || !window.toast.actions.length)
       return
-    window.toastPanelOpen = true
+    window.setOverlay({
+      kind: "toast"
+    })
     toastPanel.item.filter = ""
-    toastTimer.stop()
   }
 
   // A toast action is a copy or a backend call (Backend.performAction's
@@ -658,7 +700,7 @@ OverlayWindow {
     var action = (window.toast ? window.toast.actions : []).filter(function (a) {
       return a.id === actionId
     })[0]
-    window.toastPanelOpen = false
+    window.closeOverlay()
     if (!action)
       return
     if (action.copy !== undefined) {
@@ -724,7 +766,8 @@ OverlayWindow {
         title: "Copy Error Message",
         copy: String(title || "")
       })
-    window.toastPanelOpen = false
+    if (window.overlay.kind === "toast")
+      window.closeOverlay()
     window.toast = {
       style: style,
       title: window.t(title),
@@ -741,7 +784,7 @@ OverlayWindow {
   Timer {
     id: toastTimer
     interval: 2500
-    onTriggered: if (!window.toastPanelOpen)
+    onTriggered: if (window.overlay.kind !== "toast")
       window.toast = null
   }
 
@@ -844,10 +887,8 @@ OverlayWindow {
   property int pasteRevision: -1
   onCursorPosChanged: window.editRevision++
   onViewChanged: window.editRevision++
-  onActionPanelOpenChanged: window.editRevision++
-  onDropdownOpenChanged: window.editRevision++
-  onToastPanelOpenChanged: window.editRevision++
-  onAboutOpenChanged: window.editRevision++
+  onOverlayChanged: window.editRevision++
+  onAlertChanged: window.editRevision++
 
   function pasteClipboard() {
     if (clipboardReader.busy)
@@ -873,7 +914,7 @@ OverlayWindow {
   function insertPaste(text) {
     if (!window.takePaste() || !text)
       return
-    var list = (window.dropdownOpen ? dropdown.item : window.toastPanelOpen ? toastPanel.item : window.actionPanelOpen ? actionPanel.item : null) as ActionPanel
+    var list = (window.overlay.kind === "filter" ? dropdown.item : window.overlay.kind === "toast" ? toastPanel.item : window.overlay.kind === "actions" ? actionPanel.item : null) as ActionPanel
     if (list)
       list.filter += text
     else {
@@ -926,20 +967,8 @@ OverlayWindow {
       window.alert = null
       return
     }
-    if (window.aboutOpen) {
-      window.aboutOpen = false
-      return
-    }
-    if (window.dropdownOpen) {
-      window.dropdownOpen = false
-      return
-    }
-    if (window.toastPanelOpen) {
-      window.toggleToastPanel()
-      return
-    }
-    if (window.actionPanelOpen) {
-      window.actionPanelOpen = false
+    if (window.overlay.kind !== "") {
+      window.closeOverlay()
       return
     }
     if (shift) {
@@ -1053,9 +1082,9 @@ OverlayWindow {
       window.openSettings()
       return true
     }
-    if (window.aboutOpen) {
+    if (window.overlay.kind === "about") {
       if (ctrl && shift && key === Qt.Key_K)
-        window.aboutOpen = false
+        window.closeOverlay()
       return true
     }
     // Ctrl+V, Ctrl+Shift+V (the terminal habit) and Shift+Insert paste, into
@@ -1065,23 +1094,23 @@ OverlayWindow {
       window.pasteClipboard()
       return true
     }
-    if (window.dropdownOpen) {
+    if (window.overlay.kind === "filter") {
       if (ctrl && !shift && key === Qt.Key_P) {
-        window.dropdownOpen = false
+        window.closeOverlay()
         return true
       }
       return window.handlePopupKey(event, dropdown.item, ctrl, alt)
     }
-    if (window.toastPanelOpen) {
+    if (window.overlay.kind === "toast") {
       if (ctrl && key === Qt.Key_T) {
-        window.toggleToastPanel()
+        window.closeOverlay()
         return true
       }
       return window.handlePopupKey(event, toastPanel.item, ctrl, alt)
     }
-    if (window.actionPanelOpen) {
+    if (window.overlay.kind === "actions") {
       if (window.isActionPanelKey(ctrl, alt, shift, key)) {
-        window.actionPanelOpen = false
+        window.closeOverlay()
         return true
       }
       return window.handlePopupKey(event, actionPanel.item, ctrl, alt)
@@ -1258,7 +1287,7 @@ OverlayWindow {
     }
     // Exchange rates or zone offsets arrived: re-evaluate a calculation on screen.
     function onCalculatorRevisionChanged() {
-      if (window.shown && !window.actionPanelOpen && window.query)
+      if (window.shown && window.overlay.kind !== "actions" && window.query)
         window.rebuild(false)
     }
   }
@@ -1462,7 +1491,7 @@ OverlayWindow {
         anchors.verticalCenter: parent.verticalCenter
         x: queryBox.x + (window.query ? queryBox.offsetOf(window.query.slice(0, window.cursorPos)) + (caret.atEnd ? Style.space(1) : -Math.round(caret.width / 2)) : 0)
         color: window.look.accent
-        visible: window.shown && !window.actionPanelOpen
+        visible: window.shown && window.overlay.kind !== "actions"
 
         // The caret blinks unless motion is reduced; then it stays lit. It
         // shows solid again whenever it moves.
@@ -1502,7 +1531,7 @@ OverlayWindow {
         height: window.px(28)
         width: filterRow.implicitWidth + window.px(20)
         radius: Math.max(Style.cornerRadius, window.px(6))
-        color: Util.alpha(window.look.foreground, window.dropdownOpen ? 0.12 : 0.06)
+        color: Util.alpha(window.look.foreground, window.overlay.kind === "filter" ? 0.12 : 0.06)
         border.width: 1
         border.color: Util.alpha(window.look.foreground, 0.12)
 
@@ -1588,7 +1617,7 @@ OverlayWindow {
           appLibrary: window.appLibrary
           zoom: window.zoom
           onHovered: function (i, item, mouse) {
-            if (!window.actionPanelOpen && pointerGate.moved(item, mouse))
+            if (!window.selectionHeld && pointerGate.moved(item, mouse))
               window.select(i, true)
           }
           altHeld: window.altHeld
@@ -1626,7 +1655,7 @@ OverlayWindow {
           zoom: window.zoom
           covers: window.coverGrid
           onHovered: function (i, item, mouse) {
-            if (!window.actionPanelOpen && pointerGate.moved(item, mouse))
+            if (!window.selectionHeld && pointerGate.moved(item, mouse))
               window.select(i, true)
           }
           onClicked: function (i) {
@@ -1807,14 +1836,14 @@ OverlayWindow {
 
     Loader {
       id: actionPanel
-      active: window.actionPanelOpen
+      active: window.overlay.kind === "actions"
       z: 10
       anchors.right: parent.right
       anchors.rightMargin: card.borderRight + window.px(10)
       anchors.bottom: footer.top
       anchors.bottomMargin: window.px(6)
       sourceComponent: ActionPanel {
-        actions: window.actions
+        actions: window.overlay.kind === "actions" ? window.overlay.actions : []
         look: window.look
         zoom: window.zoom
         onActivated: function (actionId) {
@@ -1825,7 +1854,7 @@ OverlayWindow {
 
     Loader {
       id: dropdown
-      active: window.dropdownOpen
+      active: window.overlay.kind === "filter"
       z: 10
       width: window.px(240)
       anchors.right: parent.right
@@ -1853,7 +1882,7 @@ OverlayWindow {
 
     Loader {
       id: toastPanel
-      active: window.toastPanelOpen
+      active: window.overlay.kind === "toast"
       z: 10
       width: window.px(280)
       anchors.left: parent.left
@@ -1880,15 +1909,15 @@ OverlayWindow {
     }
 
     Loader {
-      active: window.aboutOpen
+      active: window.overlay.kind === "about"
       z: 10
       anchors.right: parent.right
       anchors.rightMargin: card.borderRight + window.px(10)
       anchors.bottom: footer.top
       anchors.bottomMargin: window.px(6)
       sourceComponent: InfoPanel {
-        title: window.selectedRow ? window.selectedRow.title : ""
-        rows: window.aboutRows
+        title: window.overlay.kind === "about" ? window.overlay.row.title : ""
+        rows: window.overlay.kind === "about" ? window.overlay.rows : []
         look: window.look
         zoom: window.zoom
       }

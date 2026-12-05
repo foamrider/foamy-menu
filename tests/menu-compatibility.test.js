@@ -57,7 +57,7 @@ function harness(tree, guards = {}) {
   function select(id, altHeld = false) {
     let result
     const window = {
-      actionPanelOpen: true, altHeld, t: text => text, push() {}, dismissRequested() {}, rebuild() {},
+      overlay: { kind: "" }, closeOverlay() {}, altHeld, t: text => text, push() {}, dismissRequested() {}, rebuild() {},
       backend: { callSync(method, data) {
         const reply = Rpc.callSync(backend.registry, method, data)
         result = reply.data
