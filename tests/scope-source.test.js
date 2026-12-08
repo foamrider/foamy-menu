@@ -283,6 +283,33 @@ test("suggestions: no request for a scope with suggest off; the typed text is UR
   assert.deepEqual(Array.from(h.source.suggestions.duckduckgo.items), [], "a failed reply clears the old suggestions")
 })
 
+test("a suggestion job belongs to the definition that scheduled it", () => {
+  const first = Scopes.merge(Scopes.BUILTINS, [{ name: "duckduckgo.json", definition: { id: "duckduckgo", suggest: true } }]).scopes.find(s => s.id === "duckduckgo")
+  const scopes = [first]
+  const h = harness(scopes)
+  h.source.suggest("duckduckgo", "same")
+  h.source.fetchSuggestions()
+  const old = h.suggestFetch.calls[0].job
+  h.source.suggest("duckduckgo", "retired before launch")
+
+  scopes[0] = { ...first, suggestUrl: "https://example.invalid/other?q={query}" }
+  h.source.fetchSuggestions()
+  h.finished(old, '["same",["old provider"]]', "")
+  assert.equal(h.source.suggestions.duckduckgo, undefined, "a reply from an edited provider is discarded")
+  assert.equal(h.suggestFetch.calls.length, 1, "the earlier debounce does not send the query to the edited provider")
+
+  h.source.suggest("duckduckgo", "same")
+  h.source.fetchSuggestions()
+  const current = h.suggestFetch.calls[1]
+  assert.equal(current.url, "https://example.invalid/other?q=same")
+  h.finished(current.job, '["same",["new provider"]]', "")
+  assert.deepEqual(plain(h.source.suggestions.duckduckgo.items), ["new provider"])
+
+  scopes[0] = { ...first }
+  h.finished(old, '["same",["old provider"]]', "")
+  assert.deepEqual(plain(h.source.suggestions.duckduckgo.items), ["new provider"], "restoring a definition does not revive its old job")
+})
+
 // The command ScopeSource runs for a scope.
 function scopeCommand(command, ms) {
   const h = harness([scope("probe", command, ms)])

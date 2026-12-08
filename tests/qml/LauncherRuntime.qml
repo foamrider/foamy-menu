@@ -393,6 +393,27 @@ ShellRoot {
     blockLoading: true
   }
   FileView {
+    id: shelfFile
+    path: test.backend ? test.backend.paths.scopes + "/shelf.json" : ""
+  }
+  readonly property string heldShelfRow: "scope-item:shelf:Kettle"
+  property bool heldRootScopeRan: false
+  Connections {
+    target: test.backend
+    enabled: test.probes && test.stage === 89
+    function onCandidatesRevisionChanged() {
+      if (!shelfFile.path || !backend.scopes.some(s => s.id === "shelf" && !s.rootSearch))
+        return
+      test.stage = 90
+      test.check(!!backend.candidatesById[test.heldShelfRow], "the root index still holds the old scope row")
+      const result = backend.callSync("rootSearch.performAction", {
+        id: test.heldShelfRow,
+        action: "open"
+      })
+      test.heldRootScopeRan = result.ok
+    }
+  }
+  FileView {
     id: launched
     path: Quickshell.env("FOAMY_LAUNCH_FILE")
     printErrors: false
@@ -505,7 +526,7 @@ ShellRoot {
   }
   FoamyServices.ScopeSource {
     id: runProbe
-    builtins: [test.commandScope("broken", ["/nonexistent/foamy-no-such-command"]), test.commandScope("hung", ["sh", "-c", 'sleep 300 & echo $! >> "$0"; echo $$ >> "$0"; sleep 300', test.pidFile], 2000), test.commandScope("flood", ["seq", "100000000"], 60000), test.commandScope("unbroken", ["sh", "-c", "yes | tr -d '\\n'"], 60000), test.commandScope("fine", ["printf", "one\\ntwo\\n"])]
+    builtins: [test.commandScope("broken", ["/nonexistent/foamy-no-such-command"]), test.commandScope("hung", ["sh", "-c", 'sleep 300 & echo $! >> "$0"; echo $$ >> "$0"; sleep 300', test.pidFile], 2000), test.commandScope("flood", ["seq", "100000000"], 60000), test.commandScope("unbroken", ["sh", "-c", "yes | tr -d '\\n'"], 60000), test.commandScope("changed", ["printf", "stale\\n"]), test.commandScope("fine", ["printf", "one\\ntwo\\n"])]
     property var said: []
     onMessage: function (level, text, metadata) {
       runProbe.said = runProbe.said.concat([text])
@@ -780,6 +801,10 @@ ShellRoot {
           }).data && !!backend.callSync("frecency.get", {
             id: "scope-item:ssh:web"
           }).data, "clearing the history keeps the hosts' ranking")
+          test.check(!backend.callSync("rootSearch.performAction", {
+            id: "scope-typed:ssh:admin@new.example",
+            action: "open"
+          }).ok, "a removed saved destination cannot open")
           view.popToRoot()
           view.setQuery("bookmarks")
           break
@@ -1116,8 +1141,17 @@ ShellRoot {
         runProbe.refresh("hung")
         runProbe.refresh("flood")
         runProbe.refresh("unbroken")
+        runProbe.refresh("changed")
         runProbe.refresh("fine")
         test.check(runProbe.loading, "command scopes queue up")
+        // Change the queued command while the earlier jobs still own the process.
+        runProbe.builtins = runProbe.builtins.map(s => s.id === "changed" ? Object.assign({}, s, {
+            source: {
+              type: "list",
+              items: ["changed item"]
+            }
+          }) : s)
+        runProbe.rebuild()
         break
       case 36:
         if (test.waitFor(!runProbe.loading && !guardProbe.loading && guardProbe.said.length > 0))
@@ -1132,7 +1166,8 @@ ShellRoot {
         }), "output without a newline stops at the cap, not at its 60 s deadline")
         test.check(!runProbe.failures.fine && runProbe.items.fine.map(function (i) {
           return i.title
-        }).join() === "one,two", "the queue goes on after them")
+        }).join() === "one,two", "the queue goes on after a queued command becomes a list")
+        test.check(!runProbe.failures.changed && runProbe.items.changed?.[0]?.title === "changed item", "the queued load uses the new list definition")
         test.check(guardProbe.said.indexOf("Menu guard refresh failed; keeping previous results.") >= 0 && Object.keys(guardProbe.guards.when).length === 0, "a hung guard batch ends and keeps the previous results: " + guardProbe.said)
         break
       case 37:
@@ -1940,6 +1975,141 @@ ShellRoot {
           rejected = true
         }
         test.check(rejected && !menu.opened, "invalid payload fails without opening")
+        if (!test.probes)
+          test.stage = 98
+        break
+      case 88:
+        const savedQueryId = "scope-item:duckduckgo:pasta"
+        backend.callSync("rootSearch.search", {
+          view: {
+            kind: "scope",
+            scopeId: "duckduckgo"
+          }
+        })
+        const deletedSearch = backend.callSync("rootSearch.performAction", {
+          id: savedQueryId,
+          action: "delete-history"
+        })
+        test.check(deletedSearch.ok, "a current saved search can be deleted")
+        test.check(!backend.callSync("rootSearch.performAction", {
+          id: savedQueryId,
+          action: "open"
+        }).ok, "a deleted saved search cannot open from the cache")
+        const listed = backend.callSync("rootSearch.search", {
+          view: {
+            kind: "scope",
+            scopeId: "shelf"
+          }
+        })
+        test.check(listed.ok && listed.data.some(s => s.rows.some(row => row.id === test.heldShelfRow)), "the old row was displayed inside its scope")
+        shelfFile.setText(JSON.stringify({
+          title: "Shelf",
+          source: {
+            type: "list",
+            items: ["Teapot"]
+          },
+          open: ["omarchy-launch-browser", "https://example.invalid/{value}"],
+          actions: [
+            {
+              title: "Copy Shelf",
+              copy: "{value}"
+            }
+          ]
+        }))
+        break
+      case 89:
+        // The scope revision handler checks the held root row before the index rebuild.
+        test.waitFor(false)
+        break
+      case 90:
+        if (test.waitFor(!backend.candidatesById[test.heldShelfRow]))
+          break
+        const removedShelfRow = backend.callSync("rootSearch.performAction", {
+          id: test.heldShelfRow,
+          action: "open"
+        })
+        test.check(!test.heldRootScopeRan, "a removed root scope row cannot open before the index rebuild")
+        test.check(!removedShelfRow.ok, "a removed row cannot open from the cached scope list")
+        const opened = backend.callSync("rootSearch.performAction", {
+          id: "scope:shelf",
+          action: "open"
+        })
+        test.check(opened.ok && opened.data.push.scopeId === "shelf", "the updated scope can still open")
+        const current = backend.callSync("rootSearch.performAction", {
+          id: "scope-item:shelf:Teapot",
+          action: "open"
+        })
+        test.check(current.ok && current.data.close, "the current row runs through normal dispatch")
+        break
+      case 91:
+        browsed.reload()
+        if (test.waitFor(browsed.text().trim() === "https://example.invalid/Teapot"))
+          break
+        test.check(true, "only the current row reaches the fake browser")
+        menu.open('{"menu":"root"}')
+        view.popToRoot()
+        view.request({
+          id: "scope:shelf",
+          action: "open"
+        })
+        break
+      case 92:
+        if (test.waitFor(!view.searchPending && view.selectedRow?.itemId === "scope-item:shelf:Teapot"))
+          break
+        key(Qt.Key_K, Qt.ControlModifier)
+        test.check(view.overlay.actions?.[1]?.title === "Copy Shelf", "the Actions panel shows Copy Shelf")
+        key(Qt.Key_Down)
+        shelfFile.setText(JSON.stringify({
+          title: "Shelf",
+          rootSearch: true,
+          source: {
+            type: "list",
+            items: ["Teapot"]
+          },
+          open: ["omarchy-launch-browser", "https://example.invalid/{value}"],
+          actions: [
+            {
+              title: "Open Shelf Link",
+              open: ["omarchy-launch-browser", "https://example.invalid/updated/{value}"]
+            }
+          ]
+        }))
+        break
+      case 93:
+        if (test.waitFor(backend.scopes.some(s => s.id === "shelf" && s.rootSearch) && !view.searchPending))
+          break
+        test.check(view.overlay.actions?.[1]?.title === "Copy Shelf", "the held panel still shows Copy Shelf after the edit")
+        key(Qt.Key_Return)
+        test.check(view.toast?.style === "failure" && launcher.opened, "a held Copy action cannot run the Open action at its old index")
+        break
+      case 94:
+        browsed.reload()
+        test.check(browsed.text().trim() === "https://example.invalid/Teapot", "the rejected action did not reach the fake browser")
+        key(Qt.Key_K, Qt.ControlModifier)
+        test.check(view.overlay.actions?.[1]?.title === "Open Shelf Link", "reopening Actions shows the edited definition")
+        key(Qt.Key_Down)
+        key(Qt.Key_Return)
+        break
+      case 95:
+        browsed.reload()
+        if (test.waitFor(browsed.text().trim() === "https://example.invalid/updated/Teapot"))
+          break
+        test.check(!launcher.opened, "the current action reaches the fake browser and dismisses the launcher")
+        suggestProbe.builtins = suggestProbe.builtins.map(s => Object.assign({}, s, {
+            suggestUrl: test.fetchUrl + "/ac?q=new+{query}"
+          }))
+        suggestProbe.rebuild()
+        test.check(!suggestProbe.suggestions.duckduckgo, "editing a provider clears its cached suggestions for the same query")
+        suggestProbe.suggest("duckduckgo", "pasta")
+        break
+      case 96:
+        const updated = suggestProbe.suggestions.duckduckgo
+        if (test.waitFor(updated?.items[0] === "new pasta one"))
+          break
+        test.check(updated.query === "pasta", "the same query recovers with suggestions from the edited provider")
+        test.stage = 98
+        break
+      case 98:
         console.log("FOAMY RESULT " + test.checks + " checks")
         console.log("FOAMY DONE")
         Qt.quit()

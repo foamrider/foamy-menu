@@ -596,7 +596,10 @@ function scopeActionsFor(candidate) {
   var inScope = [{ id: "open", title: candidate.openTitle || "Open", shortcut: "↵", section: "primary", icon: "" }]
   var extra = candidate.scopeActions || []
   for (var a = 0; a < extra.length; a++)
-    inScope.push({ id: "scope-action:" + a, title: extra[a].title, shortcut: "", section: extra[a].copy !== undefined ? "copy" : "primary", icon: "" })
+    inScope.push({
+      id: "scope-action:" + a, title: extra[a].title, shortcut: "", section: extra[a].copy !== undefined ? "copy" : "primary", icon: "",
+      scopeActionIdentity: JSON.stringify(extra[a])
+    })
   if (candidate.saved) {
     inScope.push({ id: "delete-history", title: "Delete from History", shortcut: "Ctrl D", section: "delete", icon: "" })
     inScope.push({ id: "clear-history", title: candidate.typed ? "Clear History" : "Clear Search History", shortcut: "Ctrl Shift D", section: "delete", icon: "" })

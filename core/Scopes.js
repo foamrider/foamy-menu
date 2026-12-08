@@ -313,7 +313,7 @@ function scopeFields(raw, id, keyword, isQuery, layout, errors) {
     enabled: raw.enabled !== false,
     title: text(raw.title, "title", errors, true),
     subtitle: text(raw.subtitle, "subtitle", errors, false),
-    keyword: String(keyword).toLowerCase(),
+    keyword: keyword.toLowerCase(),
     icon: text(raw.icon, "icon", errors, false) || (raw.iconName ? "" : DEFAULT_ICON),
     iconName: text(raw.iconName, "iconName", errors, false),
     itemsTitle: text(raw.itemsTitle, "itemsTitle", errors, false) || "Items",
@@ -356,7 +356,10 @@ function normalize(raw) {
   var layout = scopeLayout(raw, isQuery, errors)
   if (isQuery) validateQueryFlags(raw, errors)
   var keyword = raw.keyword === undefined ? id : raw.keyword
-  if (typeof keyword !== "string" || !KEYWORD_PATTERN.test(keyword)) errors.push("keyword must be 1–32 characters without spaces")
+  if (typeof keyword !== "string" || !KEYWORD_PATTERN.test(keyword)) {
+    errors.push("keyword must be 1–32 characters without spaces")
+    keyword = id
+  }
   var scope = scopeFields(raw, id, keyword, isQuery, layout, errors)
   validateScopeInput(scope, errors)
   return errors.length ? { errors: errors, id: id } : { scope: scope }
