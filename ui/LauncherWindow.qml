@@ -517,16 +517,18 @@ OverlayWindow {
 
   // index: a clicked row, selected first. Without one, an open Actions
   // panel runs on the row it lists, else the selected row does.
-  function perform(actionId, index, alternate) {
+  function perform(actionId, index, alternate, scopeActionIdentity) {
     if (window.searchPending)
       return
     const clicked = index !== undefined && index >= 0
     if (clicked)
       window.select(index)
     // Closing Actions can refresh the rows. Dispatch the row the user saw.
-    const row = !clicked && window.overlay.kind === "actions" ? window.overlay.row : window.selectedRow
+    const held = !clicked && window.overlay.kind === "actions" ? window.overlay : null
+    const row = held ? held.row : window.selectedRow
     if (!row)
       return
+    const shownScopeActionIdentity = held ? held.actions.find(a => a.id === actionId)?.scopeActionIdentity : scopeActionIdentity
     window.closeOverlay()
     // With Alt held the row shows its stand-in, so opening it runs the
     // stand-in under its own id: that id picks the confirmation, and its
@@ -535,6 +537,7 @@ OverlayWindow {
     window.request({
       id: alt ? row.altItemId : row.itemId,
       action: actionId,
+      shownScopeActionIdentity: shownScopeActionIdentity,
       shownMenuIdentity: alt ? row.altShownMenuIdentity : row.shownMenuIdentity,
       altFrom: alt ? {
         id: row.itemId,
@@ -595,14 +598,14 @@ OverlayWindow {
   function performNth(n, alternate) {
     var list = window.actionsForSelected()
     if (list.length > n)
-      window.perform(list[n].id, undefined, alternate)
+      window.perform(list[n].id, undefined, alternate, list[n].scopeActionIdentity)
   }
 
   function performIfOffered(actionIds) {
     var list = window.actionsForSelected()
     for (var i = 0; i < list.length; i++)
       if (actionIds.indexOf(list[i].id) >= 0) {
-        window.perform(list[i].id)
+        window.perform(list[i].id, undefined, undefined, list[i].scopeActionIdentity)
         return true
       }
     return false

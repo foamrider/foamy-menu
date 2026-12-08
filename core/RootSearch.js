@@ -249,9 +249,10 @@ function calculatorCandidate(calc) {
 
 // One saved calculation in Calculator History.
 function historyCandidate(entry, nowMs) {
+  var age = relativeParts(entry.createdAt, nowMs)
   return {
     id: "calculator-history:" + entry.id, type: "command", kind: "calculator-history",
-    title: entry.result, subtitle: entry.query, typeLabel: relativeParts(entry.createdAt, nowMs)[0], typeLabelValues: relativeParts(entry.createdAt, nowMs)[1],
+    title: entry.result, subtitle: entry.query, typeLabel: age[0], typeLabelValues: age[1],
     glyph: "\uf1ec", historyId: entry.id, rootSearch: { when: "always" }   // nf-fa-calculator
   }
 }
@@ -264,11 +265,6 @@ function relativeParts(ms, nowMs) {
   if (s < 86400) return ["%1 h ago", [Math.floor(s / 3600)]]
   var d = Math.floor(s / 86400)
   return d === 1 ? ["Yesterday", []] : ["%1 days ago", [d]]
-}
-
-function relativeTime(ms, nowMs) {
-  var parts = relativeParts(ms, nowMs)
-  return parts[0].replace("%1", parts[1][0])
 }
 
 // Calculator History (ref 04 App. A calculator.history): newest first,
@@ -580,53 +576,70 @@ function settingsSections(values, query, ctx, deps) {
   return out
 }
 
+function settingActions(candidate) {
+  var type = candidate.settingType
+  var number = type === "integer" || type === "number"
+  var forSetting = [{ id: "open", title: type === "boolean" ? "Toggle" : type === "enum" ? "Next Option" : "Edit", shortcut: "↵", section: "primary", icon: "" }]
+  if (type === "enum") forSetting.push({ id: "setting-previous", title: "Previous Option", shortcut: "←", section: "primary", icon: "" })
+  if (number) {
+    forSetting.push({ id: "setting-next", title: "Increase", shortcut: "→", section: "primary", icon: "" })
+    forSetting.push({ id: "setting-previous", title: "Decrease", shortcut: "←", section: "primary", icon: "" })
+  }
+  if (type === "enum") forSetting.push({ id: "setting-next", title: "Next Option", shortcut: "→", section: "primary", icon: "" })
+  if (type === "boolean") forSetting.push({ id: "setting-next", title: "Toggle", shortcut: "→", section: "primary", icon: "" })
+  forSetting.push({ id: "copy-setting-command", title: "Copy Setting Command", shortcut: "Ctrl Shift C", section: "copy", icon: "" })
+  if (!candidate.isDefault) forSetting.push({ id: "reset-setting", title: "Reset to Default", shortcut: "", section: "delete", icon: "" })
+  return forSetting
+}
+
+function scopeActionsFor(candidate) {
+  var inScope = [{ id: "open", title: candidate.openTitle || "Open", shortcut: "↵", section: "primary", icon: "" }]
+  var extra = candidate.scopeActions || []
+  for (var a = 0; a < extra.length; a++)
+    inScope.push({
+      id: "scope-action:" + a, title: extra[a].title, shortcut: "", section: extra[a].copy !== undefined ? "copy" : "primary", icon: "",
+      scopeActionIdentity: JSON.stringify(extra[a])
+    })
+  if (candidate.saved) {
+    inScope.push({ id: "delete-history", title: "Delete from History", shortcut: "Ctrl D", section: "delete", icon: "" })
+    inScope.push({ id: "clear-history", title: candidate.typed ? "Clear History" : "Clear Search History", shortcut: "Ctrl Shift D", section: "delete", icon: "" })
+  } else if (candidate.kind === "scope-item" && candidate.frecency > 1) {
+    inScope.push({ id: "reset-ranking", title: "Reset Ranking", shortcut: "", section: "configure", icon: "" })
+  }
+  return inScope
+}
+
+function calculatorActions(candidate) {
+  // ↵ copies, Ctrl ↵ pastes (SPEC §8 Calculator) [O]; delete keys are
+  // the Windows `clear` shortcuts (ref 04 §2.8).
+  var calc = [
+    { id: "copy-answer", title: "Copy Answer", shortcut: "↵", section: "primary", icon: "" },
+    { id: "paste-answer", title: "Paste Answer", shortcut: "Ctrl ↵", section: "primary", icon: "" },
+    { id: "copy-plain", title: "Copy Plain Answer", shortcut: "Ctrl Shift C", section: "copy", icon: "" },
+    { id: "copy-question-answer", title: "Copy Question and Answer", shortcut: "", section: "copy", icon: "" }
+  ]
+  if (candidate.kind === "calculator") {
+    calc.push({ id: "open-history", title: "Open Calculator History", shortcut: "", section: "configure", icon: "" })
+  } else {
+    calc.push({ id: "delete-entry", title: "Delete Entry", shortcut: "Ctrl D", section: "delete", icon: "" })
+    calc.push({ id: "delete-all-entries", title: "Delete All Entries", shortcut: "Ctrl Shift D", section: "delete", icon: "" })
+  }
+  return calc
+}
+
 function actionsFor(candidate) {
-  if (candidate.kind === "setting") {
-    var type = candidate.settingType
-    var number = type === "integer" || type === "number"
-    var forSetting = [{ id: "open", title: type === "boolean" ? "Toggle" : type === "enum" ? "Next Option" : "Edit", shortcut: "↵", section: "primary", icon: "" }]
-    if (type === "enum") forSetting.push({ id: "setting-previous", title: "Previous Option", shortcut: "←", section: "primary", icon: "" })
-    if (number) {
-      forSetting.push({ id: "setting-next", title: "Increase", shortcut: "→", section: "primary", icon: "" })
-      forSetting.push({ id: "setting-previous", title: "Decrease", shortcut: "←", section: "primary", icon: "" })
-    }
-    if (type === "enum") forSetting.push({ id: "setting-next", title: "Next Option", shortcut: "→", section: "primary", icon: "" })
-    if (type === "boolean") forSetting.push({ id: "setting-next", title: "Toggle", shortcut: "→", section: "primary", icon: "" })
-    forSetting.push({ id: "copy-setting-command", title: "Copy Setting Command", shortcut: "Ctrl Shift C", section: "copy", icon: "" })
-    if (!candidate.isDefault) forSetting.push({ id: "reset-setting", title: "Reset to Default", shortcut: "", section: "delete", icon: "" })
-    return forSetting
+  switch (candidate.kind) {
+    case "setting": return settingActions(candidate)
+    case "settings-action": return [{ id: "open", title: "Run", shortcut: "↵", section: "primary", icon: "" }]
+    case "scope-item":
+    case "scope-query": return scopeActionsFor(candidate)
+    case "calculator":
+    case "calculator-history": return calculatorActions(candidate)
+    default: return commandActions(candidate)
   }
-  if (candidate.kind === "settings-action") return [{ id: "open", title: "Run", shortcut: "↵", section: "primary", icon: "" }]
-  if (candidate.kind === "scope-item" || candidate.kind === "scope-query") {
-    var inScope = [{ id: "open", title: candidate.openTitle || "Open", shortcut: "↵", section: "primary", icon: "" }]
-    var extra = candidate.scopeActions || []
-    for (var a = 0; a < extra.length; a++)
-      inScope.push({ id: "scope-action:" + a, title: extra[a].title, shortcut: "", section: extra[a].copy !== undefined ? "copy" : "primary", icon: "" })
-    if (candidate.saved) {
-      inScope.push({ id: "delete-history", title: "Delete from History", shortcut: "Ctrl D", section: "delete", icon: "" })
-      inScope.push({ id: "clear-history", title: candidate.typed ? "Clear History" : "Clear Search History", shortcut: "Ctrl Shift D", section: "delete", icon: "" })
-    } else if (candidate.kind === "scope-item" && candidate.frecency > 1) {
-      inScope.push({ id: "reset-ranking", title: "Reset Ranking", shortcut: "", section: "configure", icon: "" })
-    }
-    return inScope
-  }
-  if (candidate.kind === "calculator" || candidate.kind === "calculator-history") {
-    // ↵ copies, Ctrl ↵ pastes (SPEC §8 Calculator) [O]; delete keys are
-    // the Windows `clear` shortcuts (ref 04 §2.8).
-    var calc = [
-      { id: "copy-answer", title: "Copy Answer", shortcut: "↵", section: "primary", icon: "" },
-      { id: "paste-answer", title: "Paste Answer", shortcut: "Ctrl ↵", section: "primary", icon: "" },
-      { id: "copy-plain", title: "Copy Plain Answer", shortcut: "Ctrl Shift C", section: "copy", icon: "" },
-      { id: "copy-question-answer", title: "Copy Question and Answer", shortcut: "", section: "copy", icon: "" }
-    ]
-    if (candidate.kind === "calculator") {
-      calc.push({ id: "open-history", title: "Open Calculator History", shortcut: "", section: "configure", icon: "" })
-    } else {
-      calc.push({ id: "delete-entry", title: "Delete Entry", shortcut: "Ctrl D", section: "delete", icon: "" })
-      calc.push({ id: "delete-all-entries", title: "Delete All Entries", shortcut: "Ctrl Shift D", section: "delete", icon: "" })
-    }
-    return calc
-  }
+}
+
+function commandActions(candidate) {
   var primary
   var list = []
   switch (candidate.kind) {
@@ -737,7 +750,10 @@ function aboutFor(c, nowMs) {
   add("Keywords", (c.keywords || []).join(", "))
   add("Alias", c.alias)
   if (typeof c.favoriteOrder === "number") add("Favorite", "#" + (c.favoriteOrder + 1))
-  if (c.openedAt) add("Last Opened", relativeParts(c.openedAt, nowMs)[0], relativeParts(c.openedAt, nowMs)[1])
+  if (c.openedAt) {
+    var age = relativeParts(c.openedAt, nowMs)
+    add("Last Opened", age[0], age[1])
+  }
   if (c.frecency > 1) add("Frecency", Math.round(c.frecency * 10) / 10)
   return rows
 }

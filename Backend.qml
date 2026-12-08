@@ -262,7 +262,13 @@ Item {
   }
 
   function decorated(id) {
-    var c = backend.candidatesById[id] || backend.scopeItem(id) || backend.settingItem(id)
+    var c = backend.candidatesById[id]
+    // The root index rebuilds on a timer. Scope actions use current membership.
+    if (c && c.kind === "scope-item" && !backend.scopeItem(id))
+      return null
+    if (c && c.kind === "scope" && !Scopes.isShown(scopeSource.scope(c.scopeId), scopeSource.items[c.scopeId]))
+      return null
+    c = c || backend.scopeItem(id) || backend.settingItem(id)
     const ctx = backend.searchContext()
     return c && RootSearch.isEnabled(c, ctx) ? RootSearch.decorate(c, ctx, backend.deps) : null
   }
@@ -421,8 +427,10 @@ Item {
   function scopeItems(scopeId) {
     var scope = scopeSource.scope(scopeId)
     var list = scopeSource.items[scopeId]
-    if (!scope || !list)
+    if (!scope || !list) {
+      delete backend.scopeItemCache[scopeId]
       return []
+    }
     var cached = backend.scopeItemCache[scopeId]
     if (cached && cached.list === list && cached.scope === scope)
       return cached.candidates
@@ -452,14 +460,26 @@ Item {
       const rest = String(id).slice("scope-typed:".length)
       const cut = rest.indexOf(":")
       const typedScope = cut > 0 ? scopeSource.scope(rest.slice(0, cut)) : null
-      return typedScope && typedScope.freeText && cut < rest.length - 1 ? Scopes.savedCandidate(typedScope, rest.slice(cut + 1), backend.tr) : null
+      if (!typedScope || !typedScope.freeText || !typedScope.history || !frecencyStore.loaded || !frecencyStore.doc.items[id])
+        return null
+      const value = rest.slice(cut + 1)
+      return Scopes.typedValueAllowed(typedScope, value) ? Scopes.savedCandidate(typedScope, value, backend.tr) : null
     }
     if (String(id).indexOf("scope-item:") !== 0)
       return null
     var scopeId = String(id).slice("scope-item:".length).split(":")[0]
-    backend.scopeItems(scopeId)
+    var scope = scopeSource.scope(scopeId)
+    var isQuery = Scopes.isQuery(scope)
+    if (!isQuery)
+      backend.scopeItems(scopeId)
     var cached = backend.scopeItemCache[scopeId]
-    return cached ? cached.byId[id] || null : null
+    var item = cached && cached.scope === scope ? cached.byId[id] || null : null
+    if (!item || !isQuery)
+      return item
+    if (item.saved)
+      return scope.history && frecencyStore.loaded && frecencyStore.doc.items[id] ? item : null
+    var current = scopeSource.suggestions[scopeId]
+    return scope.suggest && current && current.items.includes(item.value) ? item : null
   }
 
   function openScope(candidate) {
@@ -553,7 +573,7 @@ Item {
   // Enter or an extra action on an item inside a scope. The value goes into
   // argv as one argument; it never passes through a shell. The typed-text row
   // of a query scope takes its value from the search field.
-  function scopeItemAction(candidate, action, query) {
+  function scopeItemAction(candidate, action, query, shownScopeActionIdentity) {
     var scope = scopeSource.scope(candidate.scopeId)
     if (!scope)
       throw new Error("Scope " + candidate.scopeId + " is not available")
@@ -611,7 +631,8 @@ Item {
     var extra = null
     if (action !== "open") {
       extra = scope.actions[Number(action.slice("scope-action:".length))]
-      if (!extra)
+      // The position alone cannot identify an action after a scope edit.
+      if (!extra || shownScopeActionIdentity !== JSON.stringify(extra))
         throw new Error("Unknown action " + action)
       if (extra.copy !== undefined) {
         clipboard.copy(Scopes.fillText(extra.copy, value))
@@ -894,7 +915,7 @@ Item {
     if (candidate.kind === "settings-action" && action === "open")
       return backend.settingsAction(id)
     if ((candidate.kind === "scope-item" || candidate.kind === "scope-query") && (action === "open" || action.indexOf("scope-action:") === 0 || action === "delete-history" || action === "clear-history"))
-      return backend.scopeItemAction(candidate, action, query)
+      return backend.scopeItemAction(candidate, action, query, data.shownScopeActionIdentity)
 
     if (action === "open") {
       switch (candidate.kind) {
@@ -1450,6 +1471,8 @@ Item {
     pluginDir: backend.pluginDir
     builtins: backend.builtinScopes
     onScopesChanged: {
+      for (const scopeId in backend.scopeItemCache)
+        delete backend.scopeItemCache[scopeId]
       rebuildTimer.restart()
       backend.refreshRootScopes()
     }

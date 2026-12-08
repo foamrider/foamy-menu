@@ -68,7 +68,7 @@ function harness(tree, guards = {}) {
     context.window = window
     window.request = backendFunction("request", "payload", context, launcher)
     window.selectedRow = backendFunction("rowData", "c, kind", context, launcher)(backend.decorated(id), "item")
-    const activate = backendFunction("perform", "actionId, index, alternate", context, launcher)
+    const activate = backendFunction("perform", "actionId, index, alternate, scopeActionIdentity", context, launcher)
     const confirm = backendFunction("confirmAlert", "", context, launcher)
     const run = (action = "open") => { activate(action, undefined, altHeld); return result }
     run.confirm = () => { confirm(); return result }

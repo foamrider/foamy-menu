@@ -55,6 +55,20 @@ test("a scope file takes its id from the file name and must be an object", () =>
   assert.ok(Scopes.normalize({ id: "x", title: "X", source: { type: "list", items: [] }, open: ["a"], actions: [{ title: "Both", copy: "a", open: ["b"] }] }).errors)
 })
 
+test("structured keywords are reported without discarding valid scopes", () => {
+  const definition = { title: "Notes", source: { type: "list", items: ["a"] }, open: ["true"] }
+  const { scopes, errors } = Scopes.merge([], [
+    file("object.json", Scopes.parseFile("object.json", JSON.stringify({ ...definition, keyword: { toString: null } })).definition),
+    file("array.json", Scopes.parseFile("array.json", JSON.stringify({ ...definition, keyword: [{ toString: null }] })).definition),
+    file("valid.json", Scopes.parseFile("valid.json", JSON.stringify({ ...definition, keyword: "OK" })).definition)
+  ])
+  assert.deepEqual(scopes.map(s => [s.id, s.keyword]), [["valid", "ok"]])
+  assert.deepEqual(errors.map(e => [e.file, ...e.errors]), [
+    ["object.json", "keyword must be 1–32 characters without spaces"],
+    ["array.json", "keyword must be 1–32 characters without spaces"]
+  ])
+})
+
 test("invalid scope definitions are rejected, naming the field", () => {
   const base = { id: "notes", title: "Notes", source: { type: "list", items: ["a"] }, open: ["true", "{value}"] }
   const command = (timeout) => ({ source: { type: "command", command: ["true"], timeout } })
