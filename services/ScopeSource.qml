@@ -82,19 +82,26 @@ Item {
     }
     source.problems = merged.errors
     source.queryScopeIds = merged.queryIds
-    // Items of a scope whose definition changed load again on next entry.
-    var kept = ({})
+    // Keep each unchanged definition's identity and the data it owns.
+    var keptItems = ({})
+    var keptSuggestions = ({})
     var before = JSON.stringify(source.scopes)
     for (var s = 0; s < merged.scopes.length; s++) {
       var id = merged.scopes[s].id
       var old = source.scope(id)
-      if (old && JSON.stringify(old) === JSON.stringify(merged.scopes[s]) && source.items[id])
-        kept[id] = source.items[id]
+      if (!old || JSON.stringify(old) !== JSON.stringify(merged.scopes[s]))
+        continue
+      merged.scopes[s] = old
+      if (source.items[id])
+        keptItems[id] = source.items[id]
+      if (source.suggestions[id])
+        keptSuggestions[id] = source.suggestions[id]
     }
     if (JSON.stringify(merged.scopes) !== before) {
       // Items first: a scopesChanged handler may load a list source at once
       // (Backend.refreshRootScopes), and that must not be reset afterwards.
-      source.items = kept
+      source.items = keptItems
+      source.suggestions = keptSuggestions
       source.scopes = merged.scopes
       source.revision++
     }
@@ -140,26 +147,30 @@ Item {
   }
 
   function next() {
-    if (proc.running || proc.scopeId !== "" || source.queue.length === 0)
-      return
-    var id = source.queue[0]
-    source.queue = source.queue.slice(1)
-    var scope = source.scope(id)
-    if (!scope) {
-      source.next()
+    while (!proc.running && proc.scopeId === "" && source.queue.length > 0) {
+      const id = source.queue[0]
+      source.queue = source.queue.slice(1)
+      const scope = source.scope(id)
+      // A queued definition can be edited before it owns the process.
+      if (!scope)
+        continue
+      if (scope.source.type !== "command") {
+        source.refresh(id)
+        continue
+      }
+      proc.scopeId = id
+      proc.definition = JSON.stringify(scope)
+      proc.scopeCommand = Scopes.fill(scope.source.command, "", source.pluginDir)
+      proc.timeoutMs = scope.source.timeout
+      proc.lines = []
+      proc.stderrHead = ""
+      proc.startedAt = Date.now()
+      proc.command = Scopes.bounded(Scopes.capped(proc.scopeCommand), scope.source.timeout)
+      watchdog.interval = scope.source.timeout + Scopes.WATCHDOG_GRACE_MS
+      proc.running = true
+      watchdog.restart()
       return
     }
-    proc.scopeId = id
-    proc.definition = JSON.stringify(scope)
-    proc.scopeCommand = Scopes.fill(scope.source.command, "", source.pluginDir)
-    proc.timeoutMs = scope.source.timeout
-    proc.lines = []
-    proc.stderrHead = ""
-    proc.startedAt = Date.now()
-    proc.command = Scopes.bounded(Scopes.capped(proc.scopeCommand), scope.source.timeout)
-    watchdog.interval = scope.source.timeout + Scopes.WATCHDOG_GRACE_MS
-    proc.running = true
-    watchdog.restart()
   }
 
   // The one way a scope load ends: exited, couldn't start, or given up on by
@@ -202,7 +213,8 @@ Item {
   function suggest(id, query) {
     source.pendingSuggestion = {
       id: id,
-      query: query
+      query: query,
+      definition: source.scope(id)
     }
     suggestDelay.restart()
   }
@@ -221,7 +233,7 @@ Item {
     var job = source.pendingSuggestion
     source.pendingSuggestion = null
     var scope = job ? source.scope(job.id) : null
-    if (!scope || !scope.suggest)
+    if (!scope || scope !== job.definition || !scope.suggest)
       return
     // Replaces a request still in flight; its reply is dropped.
     suggestFetch.get(Scopes.fillText(scope.suggestUrl, job.query), job)
@@ -238,7 +250,8 @@ Item {
     id: suggestFetch
     timeoutSeconds: 3
     onFinished: function (job, text, failure) {
-      source.storeSuggestions(job.id, job.query, failure ? [] : Scopes.parseSuggestions(text))
+      if (source.scope(job.id) === job.definition)
+        source.storeSuggestions(job.id, job.query, failure ? [] : Scopes.parseSuggestions(text))
     }
   }
 
