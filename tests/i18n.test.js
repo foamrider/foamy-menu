@@ -20,13 +20,7 @@ test("English is keyed by itself; Norwegian has every key with the same holes", 
   assert.equal(t(no, "Use “%1” with…", ["ssh"]), "Bruk «ssh» med…")
 })
 
-// Strings the code translates: t()/tr() calls, and English data the UI
-// translates when it shows it (section, action, type and About labels).
-function usedKeys() {
-  const keys = new Set()
-  const units = new Set()
-  // Lowercase keys that are UI text all the same, for the check below.
-  const fragments = new Set()
+function addLauncherKeys(keys) {
   const qml = ["Backend.qml", "ui/LauncherWindow.qml", "ui/ActionPanel.qml", "ui/Alert.qml"].map(read).join("\n")
   for (const [, key] of qml.matchAll(/(?:FoamyI18n\.t|window\.t|backend\.tr)\("((?:[^"\\]|\\.)*)"/g)) keys.add(key)
   for (const [, key] of qml.matchAll(/showToast\("\w+", (?:saved \? )?"([^"]+)"(?: : "([^"]+)")?/g)) keys.add(key)
@@ -41,6 +35,9 @@ function usedKeys() {
   const builtins = scopes.slice(scopes.indexOf("var BUILTINS"), scopes.indexOf("function isPlainObject"))
   for (const [, key] of builtins.matchAll(/(?:title|subtitle|itemsTitle|placeholder|emptyText|openTitle): "([^"]+)"/g)) keys.add(key)
   for (const [, key] of scopes.matchAll(/\|\| "([A-Z][a-z]+)"/g)) keys.add(key)
+}
+
+function addCalculatorKeys(keys, units) {
   const calc = read("core/Calculator.js")
   // Calculator: context templates ([ "…", [values] ]), base names, and the
   // long unit names it passes through ENV.translate.
@@ -51,7 +48,9 @@ function usedKeys() {
   assert.equal(longUnits.length, (calc.match(/long: true/g) || []).length, "every long unit definition is read")
   for (const [, names] of longUnits)
     for (const [, name] of names.matchAll(/"([^"]+)"/g)) { keys.add(name); units.add(name) }
-  for (const key of ["Today", "Tomorrow", "Yesterday", "Query", "Scope", "Recent", "Items", "Open"]) keys.add(key)
+}
+
+function addSettingKeys(keys) {
   // The settings view: titles, sections, choices and how values read.
   const Settings = require("../core/Settings.js")
   for (const s of Settings.SECTIONS) keys.add(s)
@@ -65,6 +64,19 @@ function usedKeys() {
     }
     keys.add(Settings.hint(f)[0])
   }
+}
+
+// Strings the code translates: t()/tr() calls, and English data the UI
+// translates when it shows it (section, action, type and About labels).
+function usedKeys() {
+  const keys = new Set()
+  const units = new Set()
+  // Lowercase keys that are UI text all the same, for the check below.
+  const fragments = new Set()
+  addLauncherKeys(keys)
+  addCalculatorKeys(keys, units)
+  addSettingKeys(keys)
+  for (const key of ["Today", "Tomorrow", "Yesterday", "Query", "Scope", "Recent", "Items", "Open"]) keys.add(key)
   // The paste failures kit/FoamyClipboard.qml reports for the launcher's toast.
   for (const [, key] of read("kit/FoamyClipboard.qml").matchAll(/reader\.failed\("([^"]+)"\)/g)) keys.add(key)
   // The kit's text for a missing bundled helper, the SSH and Games scopes' failure.

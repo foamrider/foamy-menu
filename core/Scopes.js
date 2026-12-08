@@ -272,34 +272,42 @@ function actions(value, errors) {
   return out
 }
 
-// A complete scope from a merged definition, or { errors }.
-function normalize(raw) {
-  var errors = []
-  if (!isPlainObject(raw)) return { errors: ["a scope must be a JSON object"] }
-  var id = typeof raw.id === "string" ? raw.id : ""
-  if (!ID_PATTERN.test(id)) return { errors: ["id must be lowercase letters, digits and dashes"] }
-  // The launcher keeps per-scope state in plain objects keyed by id, where
-  // "constructor" (the only Object.prototype name ID_PATTERN allows) is taken.
-  if (id === "constructor") return { errors: ["id \"constructor\" is reserved"] }
-  if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") errors.push("enabled must be true or false")
-  var keyword = raw.keyword === undefined ? id : raw.keyword
-  var isQuery = isPlainObject(raw.source) && raw.source.type === "query"
-  var flags = ["history", "suggest", "rootSearch", "requireItems", "rootSection", "freeText"]
+function validateScopeFlags(raw, errors) {
+  var flags = ["enabled", "history", "suggest", "rootSearch", "requireItems", "rootSection", "freeText"]
   for (var f = 0; f < flags.length; f++) {
     var flag = flags[f]
     if (raw[flag] !== undefined && typeof raw[flag] !== "boolean") errors.push(flag + " must be true or false")
   }
+}
+
+function scopeLayout(raw, isQuery, errors) {
   var layout = raw.layout === undefined ? "list" : raw.layout
   if (LAYOUTS.indexOf(layout) < 0) { errors.push("layout must be \"list\", \"icons\" or \"covers\""); layout = "list" }
   if (isQuery && layout !== "list") { errors.push("a query scope has no grid layout"); layout = "list" }
-  if (isQuery && (raw.rootSearch === true || raw.requireItems === true)) errors.push("a query scope has no items for rootSearch or requireItems")
-  if (isQuery && raw.rootSection === true) errors.push("a query scope has no items for rootSection")
-  if (isQuery && raw.freeText === true) errors.push("a query scope takes the typed text already; freeText is for list and command scopes")
+  return layout
+}
+
+function validateQueryFlags(raw, errors) {
+  if (raw.rootSearch === true || raw.requireItems === true) errors.push("a query scope has no items for rootSearch or requireItems")
+  if (raw.rootSection === true) errors.push("a query scope has no items for rootSection")
+  if (raw.freeText === true) errors.push("a query scope takes the typed text already; freeText is for list and command scopes")
+}
+
+function validateScopeInput(scope, errors) {
+  if (scope.suggest && !/^https:\/\/[^\s]*\{query\}/.test(scope.suggestUrl)) errors.push("suggest needs a suggestUrl: an https URL with {query}")
+  // Typed text reaches the scope's commands as is: freeText needs a pattern
+  // that keeps out what the command would misread (an option, for ssh).
+  if (scope.freeText && !scope.valuePattern) errors.push("freeText needs a valuePattern")
+  if (scope.valuePattern) {
+    try { new RegExp(scope.valuePattern) } catch (e) { errors.push("valuePattern is not a valid regular expression") }
+  }
+}
+
+function scopeFields(raw, id, keyword, isQuery, layout, errors) {
   var freeText = !isQuery && raw.freeText === true
   // A root section lists the items in the root view, so they load early and
   // are found while typing: rootSection turns rootSearch on.
   var rootSection = !isQuery && raw.rootSection === true
-  if (typeof keyword !== "string" || !KEYWORD_PATTERN.test(keyword)) errors.push("keyword must be 1–32 characters without spaces")
   var scope = {
     id: id,
     enabled: raw.enabled !== false,
@@ -331,13 +339,26 @@ function normalize(raw) {
     builtin: raw.builtin === true
   }
   scope.steamArtwork = !!scope.source && JSON.stringify(scope.source.command) === JSON.stringify(STEAM_GAMES_COMMAND)
-  if (scope.suggest && !/^https:\/\/[^\s]*\{query\}/.test(scope.suggestUrl)) errors.push("suggest needs a suggestUrl: an https URL with {query}")
-  // Typed text reaches the scope's commands as is: freeText needs a pattern
-  // that keeps out what the command would misread (an option, for ssh).
-  if (scope.freeText && !scope.valuePattern) errors.push("freeText needs a valuePattern")
-  if (scope.valuePattern) {
-    try { new RegExp(scope.valuePattern) } catch (e) { errors.push("valuePattern is not a valid regular expression") }
-  }
+  return scope
+}
+
+// A complete scope from a merged definition, or { errors }.
+function normalize(raw) {
+  var errors = []
+  if (!isPlainObject(raw)) return { errors: ["a scope must be a JSON object"] }
+  var id = typeof raw.id === "string" ? raw.id : ""
+  if (!ID_PATTERN.test(id)) return { errors: ["id must be lowercase letters, digits and dashes"] }
+  // The launcher keeps per-scope state in plain objects keyed by id, where
+  // "constructor" (the only Object.prototype name ID_PATTERN allows) is taken.
+  if (id === "constructor") return { errors: ["id \"constructor\" is reserved"] }
+  validateScopeFlags(raw, errors)
+  var isQuery = isPlainObject(raw.source) && raw.source.type === "query"
+  var layout = scopeLayout(raw, isQuery, errors)
+  if (isQuery) validateQueryFlags(raw, errors)
+  var keyword = raw.keyword === undefined ? id : raw.keyword
+  if (typeof keyword !== "string" || !KEYWORD_PATTERN.test(keyword)) errors.push("keyword must be 1–32 characters without spaces")
+  var scope = scopeFields(raw, id, keyword, isQuery, layout, errors)
+  validateScopeInput(scope, errors)
   return errors.length ? { errors: errors, id: id } : { scope: scope }
 }
 

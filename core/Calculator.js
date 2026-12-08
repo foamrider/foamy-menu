@@ -422,44 +422,55 @@ function zoneList() {
 
 function CalcError(message) { this.message = message }
 
-function lex(input) {
-  var s = input
-  var tokens = []
-  var i = 0
-  var depth = 0
+function lexDateTime(rest, tokens) {
   var m
-  while (i < s.length) {
-    var rest = s.slice(i)
-    var ch = s.charAt(i)
-    if (/\s/.test(ch)) { i++; continue }
+  if ((m = /^(\d{4})-(\d{2})-(\d{2})(?![\d])/.exec(rest))) {
+    tokens.push({ t: "date", y: +m[1], mo: +m[2] - 1, d: +m[3] })
+    return m[0].length
+  }
+  if ((m = /^(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)(?![a-z])/i.exec(rest))) {
+    var hr = +m[1], mn = m[2] ? +m[2] : 0, pm = m[3].charAt(0).toLowerCase() === "p"
+    if (hr < 1 || hr > 12 || mn > 59) throw new CalcError("bad time")
+    tokens.push({ t: "time", h: (hr % 12) + (pm ? 12 : 0), m: mn })
+    return m[0].length
+  }
+  if ((m = /^(\d{1,2}):(\d{2})(?![\d:])/.exec(rest))) {
+    if (+m[1] > 23 || +m[2] > 59) throw new CalcError("bad time")
+    tokens.push({ t: "time", h: +m[1], m: +m[2] })
+    return m[0].length
+  }
+  return 0
+}
 
-    if ((m = /^(\d{4})-(\d{2})-(\d{2})(?![\d])/.exec(rest))) {
-      tokens.push({ t: "date", y: +m[1], mo: +m[2] - 1, d: +m[3] })
-      i += m[0].length; continue
-    }
-    if ((m = /^(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)(?![a-z])/i.exec(rest))) {
-      var hr = +m[1], mn = m[2] ? +m[2] : 0, pm = m[3].charAt(0).toLowerCase() === "p"
-      if (hr < 1 || hr > 12 || mn > 59) throw new CalcError("bad time")
-      tokens.push({ t: "time", h: (hr % 12) + (pm ? 12 : 0), m: mn })
-      i += m[0].length; continue
-    }
-    if ((m = /^(\d{1,2}):(\d{2})(?![\d:])/.exec(rest))) {
-      if (+m[1] > 23 || +m[2] > 59) throw new CalcError("bad time")
-      tokens.push({ t: "time", h: +m[1], m: +m[2] })
-      i += m[0].length; continue
-    }
-    if ((m = /^0x([0-9a-f]+)(?![0-9a-z])/i.exec(rest))) { tokens.push({ t: "num", v: parseInt(m[1], 16), base: 16 }); i += m[0].length; continue }
-    if ((m = /^0b([01]+)(?![0-9a-z])/i.exec(rest))) { tokens.push({ t: "num", v: parseInt(m[1], 2), base: 2 }); i += m[0].length; continue }
-    if ((m = /^0o([0-7]+)(?![0-9a-z])/i.exec(rest))) { tokens.push({ t: "num", v: parseInt(m[1], 8), base: 8 }); i += m[0].length; continue }
-    // 1,000,000 groups digits, except inside a call: max(100,200).
-    if ((m = (depth > 0 ? /^\d+(?:\.\d+)?(?:e[+-]?\d+)?|^\.\d+(?:e[+-]?\d+)?/i : /^(?:\d{1,3}(?:,\d{3})+(?![\d])|\d+)(?:\.\d+)?(?:e[+-]?\d+)?|^\.\d+(?:e[+-]?\d+)?/i).exec(rest))) {
-      var v = parseFloat(m[0].replace(/,/g, ""))
-      var len = m[0].length
-      // 5k = 5000 (Soulver). [I]
-      if (/^k(?![a-zA-Z])/.test(s.slice(i + len))) { v *= 1000; len++ }
-      tokens.push({ t: "num", v: v })
-      i += len; continue
-    }
+function lexNumber(rest, depth, tokens) {
+  var m
+  if ((m = /^0x([0-9a-f]+)(?![0-9a-z])/i.exec(rest))) { tokens.push({ t: "num", v: parseInt(m[1], 16), base: 16 }); return m[0].length }
+  if ((m = /^0b([01]+)(?![0-9a-z])/i.exec(rest))) { tokens.push({ t: "num", v: parseInt(m[1], 2), base: 2 }); return m[0].length }
+  if ((m = /^0o([0-7]+)(?![0-9a-z])/i.exec(rest))) { tokens.push({ t: "num", v: parseInt(m[1], 8), base: 8 }); return m[0].length }
+  // 1,000,000 groups digits, except inside a call: max(100,200).
+  if ((m = (depth > 0 ? /^\d+(?:\.\d+)?(?:e[+-]?\d+)?|^\.\d+(?:e[+-]?\d+)?/i : /^(?:\d{1,3}(?:,\d{3})+(?![\d])|\d+)(?:\.\d+)?(?:e[+-]?\d+)?|^\.\d+(?:e[+-]?\d+)?/i).exec(rest))) {
+    var v = parseFloat(m[0].replace(/,/g, ""))
+    var len = m[0].length
+    // 5k = 5000 (Soulver). [I]
+    if (/^k(?![a-zA-Z])/.test(rest.slice(len))) { v *= 1000; len++ }
+    tokens.push({ t: "num", v: v })
+    return len
+  }
+  return 0
+}
+
+var OP_SYMBOLS = table({ "×": "*", "·": "*", "⋅": "*", "÷": "/", "−": "-", "–": "-", "²": "²", "³": "³" })
+
+function lex(input) {
+  var tokens = []
+  var depth = 0
+  for (var i = 0; i < input.length;) {
+    var ch = input.charAt(i)
+    if (/\s/.test(ch)) { i++; continue }
+    var rest = input.slice(i)
+    var len = lexDateTime(rest, tokens) || lexNumber(rest, depth, tokens)
+    if (len) { i += len; continue }
+    var m
     if (CURRENCY_SYMBOLS[ch]) { tokens.push({ t: "cur", v: CURRENCY_SYMBOLS[ch] }); i++; continue }
     if ((m = /^°\s*([CF])(?![a-zA-Z])/.exec(rest))) { tokens.push({ t: "id", v: "°" + m[1] }); i += m[0].length; continue }
     if (ch === "°") { tokens.push({ t: "id", v: "°" }); i++; continue }
@@ -470,10 +481,7 @@ function lex(input) {
       if (ch === ")") depth--
       tokens.push({ t: "op", v: ch }); i++; continue
     }
-    if (ch === "×" || ch === "·" || ch === "⋅") { tokens.push({ t: "op", v: "*" }); i++; continue }
-    if (ch === "÷") { tokens.push({ t: "op", v: "/" }); i++; continue }
-    if (ch === "−" || ch === "–") { tokens.push({ t: "op", v: "-" }); i++; continue }
-    if (ch === "²" || ch === "³") { tokens.push({ t: "op", v: ch }); i++; continue }
+    if (OP_SYMBOLS[ch]) { tokens.push({ t: "op", v: OP_SYMBOLS[ch] }); i++; continue }
     if (ch === "√") { tokens.push({ t: "id", v: "sqrt" }); i++; continue }
     if ((m = /^[A-Za-zµμπτφΩÀ-ÖØ-öø-ÿ_][A-Za-z0-9µμÀ-ÖØ-öø-ÿ_]*(?:'s)?/.exec(rest))) { tokens.push({ t: "id", v: m[0] }); i += m[0].length; continue }
     throw new CalcError("unexpected " + ch)
@@ -652,8 +660,7 @@ function mergeParts(parts) {
   return out
 }
 
-function add(a, b, sign, state) {
-  state.ops++
+function addDate(a, b, sign, state) {
   if (a.type === "date" && isDuration(b)) { state.kind = "date"; return addDuration(a, b, sign) }
   if (sign > 0 && isDuration(a) && b.type === "date") { state.kind = "date"; return addDuration(b, a, 1) }
   if (a.type === "date" && b.type === "date" && sign < 0) {
@@ -662,7 +669,12 @@ function add(a, b, sign, state) {
     if (!a.hasTime && !b.hasTime) return num(Math.round(days), UNITS.d)
     return autoDuration((a.ms - b.ms) / 1000)
   }
-  if (a.type !== "num" || b.type !== "num") throw new CalcError("cannot add")
+  throw new CalcError("cannot add")
+}
+
+function add(a, b, sign, state) {
+  state.ops++
+  if (a.type !== "num" || b.type !== "num") return addDate(a, b, sign, state)
   if (b.pct && !a.pct) { state.kind = "percentage"; return num(a.n * (1 + sign * b.n), a.unit) }
   if (a.pct && b.pct) return pct(a.n + sign * b.n)
   if (a.pct || b.pct) throw new CalcError("cannot add")
@@ -676,6 +688,16 @@ function add(a, b, sign, state) {
   return num(a.n + sign * b.n, a.unit || b.unit)
 }
 
+function multiplyUnits(a, b, n, divide) {
+  if (a.offset || b.offset) throw new CalcError("affine unit")
+  // Two currencies only cancel at a known rate; without rates there is none.
+  if (a.currency && b.currency && a.currency !== b.currency && !(ENV && ENV.rates && ENV.rates.rates))
+    throw new CalcError("no exchange rates")
+  var c = compound(a, b, divide ? -1 : 1)
+  if (c.scalar !== undefined) return num(n * c.scalar)
+  return num(n * c.scale, c.unit)
+}
+
 function multiply(a, b, divide, state) {
   state.ops++
   if (a.type !== "num" || b.type !== "num") throw new CalcError("cannot multiply dates")
@@ -683,15 +705,7 @@ function multiply(a, b, divide, state) {
   if (a.pct && !b.pct && !divide) { state.kind = "percentage"; return num(a.n * b.n, b.unit) }
   var n = divide ? a.n / b.n : a.n * b.n
   if (a.pct && b.pct) return pct(n)
-  if (a.unit && b.unit) {
-    if (a.unit.offset || b.unit.offset) throw new CalcError("affine unit")
-    // Two currencies only cancel at a known rate; without rates there is none.
-    if (a.unit.currency && b.unit.currency && a.unit.currency !== b.unit.currency && !(ENV && ENV.rates && ENV.rates.rates))
-      throw new CalcError("no exchange rates")
-    var c = compound(a.unit, b.unit, divide ? -1 : 1)
-    if (c.scalar !== undefined) return num(n * c.scalar)
-    return num(n * c.scale, c.unit)
-  }
+  if (a.unit && b.unit) return multiplyUnits(a.unit, b.unit, n, divide)
   if (b.unit && divide) {
     var inv = compound({ sym: "1", dims: {}, factor: 1, offset: 0, atoms: [] }, b.unit, -1)
     return num(n * inv.scale, inv.unit)
@@ -801,6 +815,32 @@ Parser.prototype.unixWords = function() {
   return this.isWord("timestamp") || this.isWord("epoch") ? 1 : 0
 }
 
+function singleWordUnit(word, afterNumber) {
+  var unit = UNITS[word] || UNIT_NAMES[word.toLowerCase()]
+  if (!unit) {
+    var upper = UNITS[word.toUpperCase()]
+    // Lowercase c/f only read as temperatures right after a number.
+    if (afterNumber && (word === "c" || word === "f")) unit = upper
+    else if (/^[a-z]{3}$/.test(word) && upper && upper.currency) unit = upper
+  }
+  return !afterNumber && NUMBER_ONLY_UNITS[word] ? null : unit
+}
+
+function namedUnit(words, afterNumber) {
+  if (words.length === 1) return singleWordUnit(words[0], afterNumber)
+  var phrase = words.join(" ")
+  var lower = phrase.toLowerCase()
+  var unit = UNIT_NAMES[lower] || UNITS[phrase]
+  if (unit) return unit
+  var sq = /^(sq|square|cubic)\s+(.+)$/.exec(lower)
+  if (!sq) return null
+  var base = UNITS[words.slice(1).join(" ")] || UNIT_NAMES[sq[2]]
+  if (!base || dimsKey(base.dims) !== "L1") return null
+  // A matched name has nowhere to put a scale, so keep the powered unit itself.
+  var cubic = sq[1] === "cubic"
+  return UNITS[base.sym + (cubic ? "³" : "²")] || poweredUnit(base, cubic ? 3 : 2)
+}
+
 // Longest unit at the cursor: multiword names, "sq ft", "km/h", "m^2".
 Parser.prototype.matchUnit = function(afterNumber) {
   var t = this.peek()
@@ -815,25 +855,7 @@ Parser.prototype.matchUnit = function(afterNumber) {
       words.push(w.v)
     }
     if (words.length < n) continue
-    var phrase = words.join(" ")
-    var lower = phrase.toLowerCase()
-    var unit = null
-    if (n === 1) {
-      unit = UNITS[phrase] || UNIT_NAMES[lower] || null
-      // Lowercase c/f only read as temperatures right after a number.
-      if (!unit && afterNumber && (phrase === "c" || phrase === "f")) unit = UNITS[phrase.toUpperCase()]
-      if (!unit && /^[a-z]{3}$/.test(phrase) && UNITS[phrase.toUpperCase()] && UNITS[phrase.toUpperCase()].currency) unit = UNITS[phrase.toUpperCase()]
-      if (unit && !afterNumber && NUMBER_ONLY_UNITS[phrase]) unit = null
-    } else {
-      unit = UNIT_NAMES[lower] || UNITS[phrase] || null
-      var sq = /^(sq|square|cubic)\s+(.+)$/.exec(lower)
-      if (!unit && sq) {
-        var baseUnit = UNITS[words.slice(1).join(" ")] || UNIT_NAMES[sq[2]]
-        // unitPow may normalise to another unit plus a scale; a matched name
-        // has nowhere to put the scale, so keep the powered unit itself.
-        if (baseUnit && dimsKey(baseUnit.dims) === "L1") unit = UNITS[baseUnit.sym + (sq[1] === "cubic" ? "³" : "²")] || poweredUnit(baseUnit, sq[1] === "cubic" ? 3 : 2)
-      }
-    }
+    var unit = namedUnit(words, afterNumber)
     if (unit) return { unit: unit, len: n }
   }
   return null
@@ -845,6 +867,19 @@ Parser.prototype.parseUnit = function(afterNumber) {
   if (!m) return null
   this.i += m.len
   return this.continueUnit(m.unit, 1)
+}
+
+Parser.prototype.unitExponent = function() {
+  if (this.isOp("^") && this.peek(1) && this.peek(1).t === "num") {
+    this.i++
+    return this.next().v
+  }
+  if (this.isOp("²") || this.isOp("³")) return this.next().v === "²" ? 2 : 3
+  return null
+}
+
+function exponentLabel(power) {
+  return power === 2 ? "²" : power === 3 ? "³" : "^" + power
 }
 
 // The unit as typed is kept as `label` ("cm/s", "mm³"): a conversion target
@@ -861,30 +896,23 @@ Parser.prototype.continueUnit = function(unit, scale) {
       // An exponent right after the denominator is its own: m/s² is m/(s²),
       // not (m/s)².
       var denUnit = den.unit, denScale = 1, denLabel = den.unit.sym
-      var denPower = 0
-      if (this.isOp("^") && this.peek(1) && this.peek(1).t === "num") { this.i++; denPower = this.next().v }
-      else if (this.isOp("²") || this.isOp("³")) denPower = this.next().v === "²" ? 2 : 3
+      var denPower = this.unitExponent()
       if (denPower) {
         var dp = unitPow(denUnit, denPower)
         denUnit = dp.unit; denScale = dp.scale
-        denLabel += denPower === 2 ? "²" : denPower === 3 ? "³" : "^" + denPower
+        denLabel += exponentLabel(denPower)
       }
       var c = compound(unit, denUnit, -1)
       if (c.scalar !== undefined) throw new CalcError("unit cancels")
       unit = c.unit; scale *= c.scale / denScale
       label += "/" + denLabel
-    } else if (this.isOp("^") && this.peek(1) && this.peek(1).t === "num") {
-      this.i++
-      var power = this.next().v
+    } else {
+      var power = this.unitExponent()
+      if (power === null) break
       var p = unitPow(unit, power)
       unit = p.unit; scale *= p.scale
-      label += power === 2 ? "²" : power === 3 ? "³" : "^" + power
-    } else if (this.isOp("²") || this.isOp("³")) {
-      var sup = this.next().v
-      var q = unitPow(unit, sup === "²" ? 2 : 3)
-      unit = q.unit; scale *= q.scale
-      label += sup
-    } else break
+      label += exponentLabel(power)
+    }
   }
   return { unit: unit, scale: scale, label: label }
 }
@@ -924,8 +952,7 @@ Parser.prototype.parseDurationBetween = function() {
   if (!m || dimsKey(m.unit.dims) !== "T1") { this.i = start; return null }
   var dir = this.peek(m.len)
   var word = dir && dir.t === "id" ? dir.v.toLowerCase() : ""
-  if (word !== "until" && word !== "till" && word !== "since" && word !== "to" && word !== "before" && word !== "from") { this.i = start; return null }
-  if (word === "to" || word === "from") { this.i = start; return null }
+  if (["until", "till", "since", "before"].indexOf(word) < 0) { this.i = start; return null }
   this.i += m.len + 1
   var target = this.parseExpr()
   if (target.type !== "date") throw new CalcError("expected a date")
@@ -945,6 +972,22 @@ Parser.prototype.parseTarget = function(value) {
   this.state.ops++
   var t = this.peek()
   if (!t) throw new CalcError("missing target")
+  var special = this.parseSpecialTarget(t, value)
+  if (special) return special
+  var u = this.parseUnit(true)
+  if (!u) throw new CalcError("unknown target")
+  if (value.type !== "num") throw new CalcError("cannot convert")
+  // "36 km/h to cm/s": the target normalised to m/s with a scale; answer in
+  // the unit asked for, whose factor carries that scale.
+  if (u.scale !== 1 && !u.unit.currency && !u.unit.offset)
+    u = { unit: { sym: u.label, name: u.label, plural: u.label, dims: u.unit.dims, factor: unitFactor(u.unit) * u.scale, offset: 0, long: false, currency: "", hint: "", atoms: u.unit.atoms }, scale: 1 }
+  this.state.kind = u.unit.currency ? "currency" : "conversion"
+  this.state.fromUnit = value.unit
+  this.state.toUnit = u.unit
+  return convert(value, u.unit)
+}
+
+Parser.prototype.parseSpecialTarget = function(t, value) {
   if (t.t === "id" && BASES[t.v.toLowerCase()] && this.tokens.length === this.i + 1) {
     this.i++
     if (value.type !== "num" || value.unit || value.pct) throw new CalcError("bases take plain numbers")
@@ -960,29 +1003,19 @@ Parser.prototype.parseTarget = function(value) {
     this.state.kind = "unix"
     return unixValue(value.ms)
   }
-  if (t.t === "id" && t.v.toLowerCase() === "date" && this.tokens.length === this.i + 1) {
+  if (this.isWord("date") && this.tokens.length === this.i + 1) {
     this.i++
     if (value.type !== "num" || value.unit || value.pct) throw new CalcError("expected a timestamp")
     this.state.fromUnix = true
     return fromUnix(value.n)
   }
-  if ((t.t === "op" && t.v === "%") || (t.t === "id" && t.v.toLowerCase() === "percent")) {
+  if (this.isOp("%") || this.isWord("percent")) {
     this.i++
     if (value.type !== "num" || value.unit) throw new CalcError("bad percent")
     this.state.kind = "percentage"
     return pct(value.n)
   }
-  var u = this.parseUnit(true)
-  if (!u) throw new CalcError("unknown target")
-  if (value.type !== "num") throw new CalcError("cannot convert")
-  // "36 km/h to cm/s": the target normalised to m/s with a scale; answer in
-  // the unit asked for, whose factor carries that scale.
-  if (u.scale !== 1 && !u.unit.currency && !u.unit.offset)
-    u = { unit: { sym: u.label, name: u.label, plural: u.label, dims: u.unit.dims, factor: unitFactor(u.unit) * u.scale, offset: 0, long: false, currency: "", hint: "", atoms: u.unit.atoms }, scale: 1 }
-  this.state.kind = u.unit.currency ? "currency" : "conversion"
-  this.state.fromUnit = value.unit
-  this.state.toUnit = u.unit
-  return convert(value, u.unit)
+  return null
 }
 
 Parser.prototype.parseExpr = function() {
@@ -1009,6 +1042,28 @@ Parser.prototype.parseExpr = function() {
   }
 }
 
+function modulo(left, r, state) {
+  if (left.type !== "num" || r.type !== "num") throw new CalcError("bad modulo")
+  state.ops++
+  var rn = left.unit && r.unit ? convert(r, left.unit).n : r.n
+  return num(((left.n % rn) + rn) % rn, left.unit)
+}
+
+function percentageOf(left, whole, w, state) {
+  if (whole.type !== "num") throw new CalcError("bad percentage")
+  state.ops++
+  state.kind = "percentage"
+  return num(w === "of" ? whole.n * left.n : whole.n * (w === "off" ? 1 - left.n : 1 + left.n), whole.unit)
+}
+
+function implicitProduct(left, t) {
+  if (left.type !== "num" || left.unit || left.pct) return false
+  if (t.t === "op") return t.v === "("
+  if (t.t !== "id") return false
+  var word = t.v.toLowerCase()
+  return CONSTANTS[word] !== undefined || FUNCTIONS[word]
+}
+
 Parser.prototype.parseMul = function() {
   var left = this.parseUnary()
   for (;;) {
@@ -1017,23 +1072,13 @@ Parser.prototype.parseMul = function() {
     if (t.t === "op" && (t.v === "*" || t.v === "/")) {
       this.i++
       left = multiply(left, this.parseUnary(), t.v === "/", this.state)
-    } else if ((t.t === "op" && t.v === "%") || (t.t === "id" && t.v.toLowerCase() === "mod")) {
+    } else if (this.isOp("%") || this.isWord("mod")) {
       this.i++
-      var r = this.parseUnary()
-      if (left.type !== "num" || r.type !== "num") throw new CalcError("bad modulo")
-      this.state.ops++
-      var rn = left.unit && r.unit ? convert(r, left.unit).n : r.n
-      left = num(((left.n % rn) + rn) % rn, left.unit)
+      left = modulo(left, this.parseUnary(), this.state)
     } else if (t.t === "id" && left.type === "num" && left.pct && /^(of|off|on)$/i.test(t.v)) {
       this.i++
-      var whole = this.parseUnary()
-      if (whole.type !== "num") throw new CalcError("bad percentage")
-      var w = t.v.toLowerCase()
-      this.state.ops++
-      this.state.kind = "percentage"
-      left = num(w === "of" ? whole.n * left.n : whole.n * (w === "off" ? 1 - left.n : 1 + left.n), whole.unit)
-    } else if (left.type === "num" && !left.unit && !left.pct && (
-      (t.t === "op" && t.v === "(") || (t.t === "id" && (CONSTANTS[t.v.toLowerCase()] !== undefined || FUNCTIONS[t.v.toLowerCase()])))) {
+      left = percentageOf(left, this.parseUnary(), t.v.toLowerCase(), this.state)
+    } else if (implicitProduct(left, t)) {
       left = multiply(left, this.parseUnary(), false, this.state)   // 2pi, 3(4+5), 2 sqrt 9
     } else return left
   }
@@ -1077,34 +1122,149 @@ Parser.prototype.startsOperand = function(k) {
   return CONSTANTS[w] !== undefined || !!FUNCTIONS[w]
 }
 
-Parser.prototype.parsePrimary = function() {
-  var t = this.next()
-  if (!t) throw new CalcError("unexpected end")
+Parser.prototype.optionalYear = function() {
+  var t = this.peek()
+  return t && t.t === "num" && t.v >= 1000 ? this.next().v : null
+}
 
-  if (t.t === "num") {
-    if (t.base && t.base !== 10) this.state.ops++     // 0xff reads as 255
-    // "25 dec", "25 december 2026"
-    var mi = this.peek() && this.peek().t === "id" ? monthIndex(this.peek().v) : -1
-    if (mi >= 0 && Math.floor(t.v) === t.v && t.v >= 1 && t.v <= 31) {
-      this.i++
-      var y = this.peek() && this.peek().t === "num" && this.peek().v >= 1000 ? this.next().v : null
-      return date(y === null ? makeDate(new Date(today()).getFullYear(), mi, t.v) : makeDate(y, mi, t.v), false)
-    }
-    // "in" after a number is inches unless a conversion target follows.
-    if (this.isWord("in") && this.peek(1) && (this.peek(1).t === "id" || this.peek(1).t === "cur") && !this.isWord("in", 1) && !this.isWord("to", 1)) return num(t.v)
-    var u = this.parseUnit(true)
-    if (!u) return num(t.v)
-    var quantity = num(t.v * u.scale, u.unit)
-    // "5 ft 3 in", "1 h 30 min": adjacent quantities of one dimension add up. [D]
-    while (this.peek() && this.peek().t === "num" && !this.peek().base && !quantity.unit.offset && !quantity.unit.currency) {
-      var save = this.i
-      var part = this.next()
-      var pu = this.parseUnit(true)
-      if (!pu || pu.unit.offset || pu.unit.currency || !sameDims(pu.unit.dims, quantity.unit.dims)) { this.i = save; break }
-      quantity = add(quantity, num(part.v * pu.scale, pu.unit), 1, this.state)
-    }
-    return quantity
+Parser.prototype.parseNumber = function(t) {
+  if (t.base && t.base !== 10) this.state.ops++     // 0xff reads as 255
+  // "25 dec", "25 december 2026"
+  var mi = this.peek() && this.peek().t === "id" ? monthIndex(this.peek().v) : -1
+  if (mi >= 0 && Math.floor(t.v) === t.v && t.v >= 1 && t.v <= 31) {
+    this.i++
+    var y = this.optionalYear()
+    return date(y === null ? makeDate(new Date(today()).getFullYear(), mi, t.v) : makeDate(y, mi, t.v), false)
   }
+  // "in" after a number is inches unless a conversion target follows.
+  if (this.isWord("in") && this.peek(1) && (this.peek(1).t === "id" || this.peek(1).t === "cur") && !this.isWord("in", 1) && !this.isWord("to", 1)) return num(t.v)
+  return this.parseQuantity(t.v)
+}
+
+Parser.prototype.parseQuantity = function(n) {
+  var u = this.parseUnit(true)
+  if (!u) return num(n)
+  var quantity = num(n * u.scale, u.unit)
+  // "5 ft 3 in", "1 h 30 min": adjacent quantities of one dimension add up. [D]
+  while (this.peek() && this.peek().t === "num" && !this.peek().base && !quantity.unit.offset && !quantity.unit.currency) {
+    var save = this.i
+    var part = this.next()
+    var pu = this.parseUnit(true)
+    if (!pu || pu.unit.offset || pu.unit.currency || !sameDims(pu.unit.dims, quantity.unit.dims)) { this.i = save; break }
+    quantity = add(quantity, num(part.v * pu.scale, pu.unit), 1, this.state)
+  }
+  return quantity
+}
+
+Parser.prototype.parseFunctionCall = function(w) {
+  var args = []
+  if (this.isOp("(")) {
+    this.i++
+    args.push(this.parseExpr())
+    while (this.isOp(",")) { this.i++; args.push(this.parseExpr()) }
+    this.expectOp(")")
+  } else args.push(this.parsePower())
+  return callFunction(w, args, this.state)
+}
+
+// "unix 1700000000", "timestamp 1700000000"; "unix time" / "unix now"
+// is the current one. A bare "unix" or "epoch" is a word, not a row.
+Parser.prototype.parseUnix = function(w) {
+  var len = this.unixWords()
+  if (!len) return null
+  var start = this.i
+  this.i += len
+  var t = this.peek()
+  if (t && t.t === "num" && !t.base) {
+    this.state.ops++
+    this.state.fromUnix = true
+    return fromUnix(this.next().v)
+  }
+  if (w === "unix" && (len === 2 || this.isWord("now"))) {
+    if (this.isWord("now")) this.i++
+    this.state.ops++
+    this.state.kind = "unix"
+    return unixValue(nowMs())
+  }
+  this.i = start
+  return null
+}
+
+function relativeDate(w) {
+  if (w === "now") return date(nowMs(), true)
+  if (w === "today") return date(today(), false)
+  if (w === "tomorrow") return date(addDuration(date(today()), num(1, UNITS.d), 1).ms, false)
+  if (w === "yesterday") return date(addDuration(date(today()), num(1, UNITS.d), -1).ms, false)
+  if (w === "noon" || w === "midnight") { var dd = new Date(today()); dd.setHours(w === "noon" ? 12 : 0); return date(dd.getTime(), true) }
+  return null
+}
+
+Parser.prototype.parseHoliday = function(t) {
+  // Holidays, longest name first.
+  for (var n = 3; n >= 1; n--) {
+    var words = [t.v]
+    for (var k = 0; k < n - 1; k++) { var x = this.peek(k); if (x && x.t === "id") words.push(x.v) }
+    var hol = HOLIDAYS[words.join(" ").toLowerCase()]
+    if (words.length === n && hol) { this.i += n - 1; return yearless(date(nextOccurrence(hol[0], hol[1]), false), hol[0], hol[1]) }
+  }
+  return null
+}
+
+Parser.prototype.parseMonthDay = function(t) {
+  // "dec 25", "december 25 2026", "dec 25, 2026"
+  var month = monthIndex(t.v)
+  if (month >= 0 && this.peek() && this.peek().t === "num") {
+    var day = this.next().v
+    if (this.isOp(",") && this.peek(1) && this.peek(1).t === "num") this.i++
+    var year = this.optionalYear()
+    return year === null ? yearless(date(makeDate(new Date(today()).getFullYear(), month, day), false), month, day) : date(makeDate(year, month, day), false)
+  }
+  return null
+}
+
+Parser.prototype.parseWeekday = function(w) {
+  // "friday", "next friday", "last friday"
+  var rel = w === "next" || w === "last" || w === "this" ? w : ""
+  var wd = weekdayIndex(rel ? (this.peek() && this.peek().t === "id" ? this.peek().v : "") : w)
+  if (wd >= 0) {
+    if (rel) this.i++
+    var base = new Date(today())
+    var delta = (wd - base.getDay() + 7) % 7
+    if (rel === "next" && delta === 0) delta = 7
+    if (rel === "last") delta = delta === 0 ? -7 : delta - 7
+    base.setDate(base.getDate() + delta)
+    return date(base.getTime(), false)
+  }
+  return null
+}
+
+Parser.prototype.parseWord = function(t) {
+  var w = t.v.toLowerCase()
+  if (FUNCTIONS[w]) { this.i++; return this.parseFunctionCall(w) }
+  if (CONSTANTS[t.v] !== undefined || (CONSTANTS[w] !== undefined && w !== "e")) {
+    this.i++
+    if (w !== "e") this.state.ops++
+    return num(CONSTANTS[t.v] !== undefined ? CONSTANTS[t.v] : CONSTANTS[w])
+  }
+  var unix = this.parseUnix(w)
+  if (unix) return unix
+
+  this.i++
+  var calendar = relativeDate(w) || this.parseHoliday(t) || this.parseMonthDay(t) || this.parseWeekday(w)
+  if (calendar) return calendar
+  this.i--
+  // A unit alone is one of it: "kg to lb", "mile in km". [D]
+  var lone = this.parseUnit(false)
+  if (lone) return num(lone.scale, lone.unit)
+  throw new CalcError("unexpected " + t.v)
+}
+
+Parser.prototype.parsePrimary = function() {
+  var t = this.peek()
+  if (!t) throw new CalcError("unexpected end")
+  if (t.t === "id") return this.parseWord(t)
+  this.i++
+  if (t.t === "num") return this.parseNumber(t)
 
   if (t.t === "cur") {
     var amount = this.parsePostfix()
@@ -1126,80 +1286,6 @@ Parser.prototype.parsePrimary = function() {
   if (t.t === "date") return date(makeDate(t.y, t.mo, t.d), false)
   if (t.t === "time") { var d = new Date(today()); d.setHours(t.h, t.m, 0, 0); return date(d.getTime(), true) }
 
-  if (t.t === "id") {
-    var w = t.v.toLowerCase()
-    if (FUNCTIONS[w]) {
-      var args = []
-      if (this.isOp("(")) {
-        this.i++
-        args.push(this.parseExpr())
-        while (this.isOp(",")) { this.i++; args.push(this.parseExpr()) }
-        this.expectOp(")")
-      } else args.push(this.parsePower())
-      return callFunction(w, args, this.state)
-    }
-    if (CONSTANTS[t.v] !== undefined || (CONSTANTS[w] !== undefined && w !== "e")) {
-      if (w !== "e") this.state.ops++
-      return num(CONSTANTS[t.v] !== undefined ? CONSTANTS[t.v] : CONSTANTS[w])
-    }
-    // "unix 1700000000", "timestamp 1700000000"; "unix time" / "unix now"
-    // is the current one. A bare "unix" or "epoch" is a word, not a row.
-    this.i--
-    var unixLen = this.unixWords()
-    this.i++
-    if (unixLen) {
-      this.i += unixLen - 1
-      if (this.peek() && this.peek().t === "num" && !this.peek().base) {
-        this.state.ops++
-        this.state.fromUnix = true
-        return fromUnix(this.next().v)
-      }
-      if (w === "unix" && (unixLen === 2 || this.isWord("now"))) {
-        if (this.isWord("now")) this.i++
-        this.state.ops++
-        this.state.kind = "unix"
-        return unixValue(nowMs())
-      }
-      this.i -= unixLen - 1
-    }
-    if (w === "now") return date(nowMs(), true)
-    if (w === "today") return date(today(), false)
-    if (w === "tomorrow") return date(addDuration(date(today()), num(1, UNITS.d), 1).ms, false)
-    if (w === "yesterday") return date(addDuration(date(today()), num(1, UNITS.d), -1).ms, false)
-    if (w === "noon" || w === "midnight") { var dd = new Date(today()); dd.setHours(w === "noon" ? 12 : 0); return date(dd.getTime(), true) }
-    // Holidays, longest name first.
-    for (var n = 3; n >= 1; n--) {
-      var words = [t.v]
-      for (var k = 0; k < n - 1; k++) { var x = this.peek(k); if (x && x.t === "id") words.push(x.v) }
-      var hol = HOLIDAYS[words.join(" ").toLowerCase()]
-      if (words.length === n && hol) { this.i += n - 1; return yearless(date(nextOccurrence(hol[0], hol[1]), false), hol[0], hol[1]) }
-    }
-    // "dec 25", "december 25 2026", "dec 25, 2026"
-    var month = monthIndex(t.v)
-    if (month >= 0 && this.peek() && this.peek().t === "num") {
-      var day = this.next().v
-      if (this.isOp(",") && this.peek(1) && this.peek(1).t === "num") this.i++
-      var year = this.peek() && this.peek().t === "num" && this.peek().v >= 1000 ? this.next().v : null
-      return year === null ? yearless(date(makeDate(new Date(today()).getFullYear(), month, day), false), month, day) : date(makeDate(year, month, day), false)
-    }
-    // "friday", "next friday", "last friday"
-    var rel = w === "next" || w === "last" || w === "this" ? w : ""
-    var wd = weekdayIndex(rel ? (this.peek() && this.peek().t === "id" ? this.peek().v : "") : t.v)
-    if (wd >= 0) {
-      if (rel) this.i++
-      var base = new Date(today())
-      var delta = (wd - base.getDay() + 7) % 7
-      if (rel === "next" && delta === 0) delta = 7
-      if (rel === "last") delta = delta === 0 ? -7 : delta - 7
-      base.setDate(base.getDate() + delta)
-      return date(base.getTime(), false)
-    }
-    // A unit alone is one of it: "kg to lb", "mile in km". [D]
-    this.i--
-    var lone = this.parseUnit(false)
-    if (lone) return num(lone.scale, lone.unit)
-    this.i++
-  }
   throw new CalcError("unexpected " + (t.v === undefined ? t.t : t.v))
 }
 
@@ -1228,21 +1314,23 @@ function localOffset() {
   return ENV && typeof ENV.localOffset === "number" ? ENV.localOffset : -new Date(nowMs()).getTimezoneOffset()
 }
 
+function timeZonePrefix(tokens, words) {
+  if (words(0) === "what" && words(1) === "time" && words(2) === "is" && words(3) === "it") return { now: true, len: 4 }
+  if (words(0) === "current" && words(1) === "time") return { now: true, len: 2 }
+  if (words(0) === "time" || words(0) === "now") return { now: true, len: 1 }
+  if (tokens[0] && tokens[0].t === "time") return { time: tokens[0], len: 1 }
+  if (words(0) === "noon" || words(0) === "midnight") return { time: { h: words(0) === "noon" ? 12 : 0, m: 0 }, len: 1 }
+  return { len: 0 }
+}
+
 // "time in tokyo", "tokyo time", "now in london", "3pm in tokyo",
 // "3pm london", "3pm london to new york", "15:00 utc in nyc"
 function parseTimeZone(tokens) {
-  var i = 0
-  var words = function(k) { return tokens[k] && tokens[k].t === "id" ? tokens[k].v.toLowerCase() : "" }
-  var time = null
-  var explicitNow = false
-  if (words(0) === "what" && words(1) === "time" && words(2) === "is" && words(3) === "it") { i = 4; explicitNow = true }
-  else if (words(0) === "current" && words(1) === "time") { i = 2; explicitNow = true }
-  else if (words(0) === "time" || words(0) === "now") { i = 1; explicitNow = true }
-  else if (tokens[0] && tokens[0].t === "time") { time = tokens[0]; i = 1 }
-  else if (words(0) === "noon" || words(0) === "midnight") { time = { h: words(0) === "noon" ? 12 : 0, m: 0 }; i = 1 }
-
+  function words(k) { return tokens[k] && tokens[k].t === "id" ? tokens[k].v.toLowerCase() : "" }
+  var prefix = timeZonePrefix(tokens, words)
+  var i = prefix.len
   var from = null, to = null
-  if (time) {
+  if (prefix.time) {
     var src = placeAt(tokens, i)
     if (src) { from = src; i += src.len }
     if (CONVERT_WORDS[words(i)] || words(i) === "at") {
@@ -1257,11 +1345,15 @@ function parseTimeZone(tokens) {
     to = placeAt(tokens, i)
     if (!to) return null
     i += to.len
-    if (words(i) === "time" || words(i) === "now") { i++; explicitNow = true }
-    if (!explicitNow) return null
+    if (words(i) === "time" || words(i) === "now") i++
+    else if (!prefix.now) return null
   }
   if (i !== tokens.length) return null
 
+  return zonedTime(prefix.time || null, from, to)
+}
+
+function zonedTime(time, from, to) {
   var fromOffset = from ? zoneOffset(from.zone) : localOffset()
   var toOffset = to ? zoneOffset(to.zone) : localOffset()
   var instant
@@ -1324,22 +1416,23 @@ function unitLabel(unit, n) {
   return ENV && typeof ENV.translate === "function" ? ENV.translate(name) : name
 }
 
-function titleCase(s) { return s.replace(/(^|\s)([a-z])/g, function(_, a, b) { return a + b.toUpperCase() }) }
 
 function pad2(n) { return (n < 10 ? "0" : "") + n }
+
+function presentDate(v) {
+  var d = new Date(v.ms)
+  var text = ENV && typeof ENV.formatDate === "function"
+    ? ENV.formatDate(v.ms) + (v.hasTime ? ", " + clock(d.getHours(), d.getMinutes()) : "")
+    : WEEKDAY_NAMES[d.getDay()] + ", " + d.getDate() + " " + MONTH_NAMES[d.getMonth()] + " " + d.getFullYear() + (v.hasTime ? " at " + clock(d.getHours(), d.getMinutes()) : "")
+  var iso = d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + (v.hasTime ? " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes()) : "")
+  return { display: text, plain: iso, context: relativeDays(v.ms) }
+}
 
 // { display, plain, context } for a value. display is written as the
 // language writes it (Enter copies it); plain is the machine form (Ctrl+Shift+C).
 // context is [English template, values] for the line under the answer, or null.
 function present(v) {
-  if (v.type === "date") {
-    var d = new Date(v.ms)
-    var text = ENV && typeof ENV.formatDate === "function"
-      ? ENV.formatDate(v.ms) + (v.hasTime ? ", " + clock(d.getHours(), d.getMinutes()) : "")
-      : WEEKDAY_NAMES[d.getDay()] + ", " + d.getDate() + " " + MONTH_NAMES[d.getMonth()] + " " + d.getFullYear() + (v.hasTime ? " at " + clock(d.getHours(), d.getMinutes()) : "")
-    var iso = d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + (v.hasTime ? " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes()) : "")
-    return { display: text, plain: iso, context: relativeDays(v.ms) }
-  }
+  if (v.type === "date") return presentDate(v)
   if (v.unix) {
     var stamp = String(v.n)
     return { display: stamp, plain: stamp, context: ["Unix timestamp", []] }
@@ -1372,12 +1465,6 @@ function present(v) {
     return { display: group(n) + " " + unitLabel(v.unit, v.n), plain: n + " " + english, context: null }
   }
   return { display: group(n), plain: n, context: null }
-}
-
-function currencyName(code) {
-  var c = CURRENCIES[code]
-  var name = c.names.filter(function(n) { return n.indexOf(" ") > 0 })[0] || c.names[0]
-  return titleCase(name).replace(/^Us /, "US ") + " (" + code + ")"
 }
 
 function clock(h, m) {
@@ -1523,6 +1610,33 @@ function pretty(q, conversion) {
   return s
 }
 
+function expressionResult(tokens, q, typed) {
+  var parser = new Parser(tokens)
+  var value = parser.parseStatement()
+  var state = parser.state
+  if (state.ops === 0 && !(value.type === "date" && isBareDate(q))) return null
+  if (value.type === "num" && !isFinite(value.n)) return null
+  if (value.type === "date" && !isFinite(value.ms)) return null
+  var shown = present(value)
+  var kind = value.type === "date" ? "date" : state.kind
+  var context = shown.context
+  if (kind === "currency" && state.fromUnit && state.toUnit && state.fromUnit !== state.toUnit) {
+    // The rate the answer used: 1 USD = 10.46 NOK.
+    context = ["%1 = %2", ["1 " + state.fromUnit.currency, present(convert(num(1, state.fromUnit), state.toUnit)).display]]
+  }
+  if (!context) context = ["%1", [pretty(typed, kind === "conversion" || kind === "currency")]]
+  return {
+    kind: kind,
+    input: typed,
+    result: shown.display,
+    copy: shown.display,
+    plain: shown.plain,
+    value: value.type === "num" ? value.n : value.ms,
+    context: context[0],
+    contextValues: context[1]
+  }
+}
+
 function evaluate(query, env) {
   var typed = String(query || "").trim()
   if (!typed || typed.length > 200) return null
@@ -1536,30 +1650,7 @@ function evaluate(query, env) {
       var t = presentTime(tz)
       return { kind: "time", input: typed, result: t.display, copy: t.display, plain: t.plain, context: t.context[0], contextValues: t.context[1] }
     }
-    var parser = new Parser(tokens)
-    var value = parser.parseStatement()
-    var state = parser.state
-    if (state.ops === 0 && !(value.type === "date" && isBareDate(q))) return null
-    if (value.type === "num" && !isFinite(value.n)) return null
-    if (value.type === "date" && !isFinite(value.ms)) return null
-    var shown = present(value)
-    var kind = value.type === "date" ? "date" : state.kind
-    var context = shown.context
-    if (kind === "currency" && state.fromUnit && state.toUnit && state.fromUnit !== state.toUnit) {
-      // The rate the answer used: 1 USD = 10.46 NOK.
-      context = ["%1 = %2", ["1 " + state.fromUnit.currency, present(convert(num(1, state.fromUnit), state.toUnit)).display]]
-    }
-    if (!context) context = ["%1", [pretty(typed, kind === "conversion" || kind === "currency")]]
-    return {
-      kind: kind,
-      input: typed,
-      result: shown.display,
-      copy: shown.display,
-      plain: shown.plain,
-      value: value.type === "num" ? value.n : value.ms,
-      context: context[0],
-      contextValues: context[1]
-    }
+    return expressionResult(tokens, q, typed)
   } catch (e) {
     if (e instanceof CalcError) return null
     throw e

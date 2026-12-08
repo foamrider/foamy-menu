@@ -53,6 +53,51 @@ function transliterate(s) {
 }
 
 
+// Reject queries whose letters cannot appear in order before scoring the rows.
+function containsSubsequence(t, q, querySep) {
+  var ti = 0
+  for (var qi = 0; qi < q.length; qi++) {
+    var ch = q.charAt(qi)
+    if (querySep(ch)) {
+      for (var s = ti; s < t.length; s++) {
+        if (isSeparator(t.charAt(s))) { ti = s + 1; break }
+      }
+    } else {
+      var found = t.indexOf(ch, ti)
+      if (found < 0) return false
+      ti = found + 1
+    }
+  }
+  return true
+}
+
+function fuzzyCellScore(t, bounds, col, firstRow, sepMatch) {
+  if (sepMatch) return 1
+  if (firstRow && col === 0) return 4
+  var wordStart = bounds[col] || (col > 0 && isSeparator(t.charAt(col - 1)))
+  return wordStart && !isSeparator(t.charAt(col)) ? 3 : 2
+}
+
+// Adjacent matches keep the previous score. Every longer gap costs one,
+// so only the best earlier column matters as the row advances.
+function scoreRow(t, bounds, ch, chSep, prev, first, end) {
+  var scores = []
+  for (var i = 0; i < t.length; i++) scores.push(-Infinity)
+  var firstCol = -1
+  var earlier = -Infinity
+  for (var col = first + 1; col < end; col++) {
+    if (prev && col >= first + 2) earlier = Math.max(earlier, prev[col - 2])
+    var tc = t.charAt(col)
+    var sepMatch = chSep && isSeparator(tc)
+    if (tc !== ch && !sepMatch) continue
+    var preceding = prev ? Math.max(prev[col - 1], earlier - 1) : 0
+    if (preceding === -Infinity) continue
+    scores[col] = preceding + fuzzyCellScore(t, bounds, col, !prev, sepMatch)
+    if (firstCol < 0) firstCol = col
+  }
+  return { firstCol: firstCol, scores: scores }
+}
+
 function fuzzyMatch(target, query, options) {
   var literalDots = !!(options && options.literalQueryDots)
   var tn = normalize(target)
@@ -73,24 +118,12 @@ function fuzzyMatch(target, query, options) {
   var u = q.length - sepCount
   if (u > t.length) return "unmatched"
 
-  if (u > 2) {
-    var ti = 0
-    for (var qi = 0; qi < q.length; qi++) {
-      var qc = q.charAt(qi)
-      if (querySep(qc)) {
-        for (var s = ti; s < t.length; s++) {
-          if (isSeparator(t.charAt(s))) { ti = s + 1; break }
-        }
-        continue
-      }
-      var found = t.indexOf(qc, ti)
-      if (found < 0) return "unmatched"
-      ti = found + 1
-    }
-  }
+  if (u > 2 && !containsSubsequence(t, q, querySep)) return "unmatched"
+  return scoreQuery(t, bounds, q, querySep, u)
+}
 
+function scoreQuery(t, bounds, q, querySep, u) {
   var n = t.length
-  var NEG = -Infinity
   var prev = null
   var d = -1
   var p = 0
@@ -99,43 +132,12 @@ function fuzzyMatch(target, query, options) {
   for (var row = 0; row < q.length; row++) {
     var ch = q.charAt(row)
     var chSep = querySep(ch)
-    var cur = []
-    for (var z = 0; z < n; z++) cur.push(NEG)
-    var firstCol = -1
     var end = Math.min(n, n - (u - 1 - p))
-
-    for (var e = d + 1; e < end; e++) {
-      var tc = t.charAt(e)
-      var sepMatch = chSep && isSeparator(tc)
-      if (!(tc === ch || sepMatch)) continue
-
-      var cellScore
-      if (sepMatch) cellScore = 1
-      else if (p === 0 && e === 0) cellScore = 4
-      else {
-        var wordStart = bounds[e] || (e > 0 && isSeparator(t.charAt(e - 1)))
-        cellScore = (wordStart && !isSeparator(tc)) ? 3 : 2
-      }
-
-      var cell = NEG
-      if (p === 0) {
-        cell = cellScore
-      } else {
-        for (var r = d; r < e; r++) {
-          if (prev[r] === NEG) continue
-          var v = prev[r] + cellScore - (r === e - 1 ? 0 : 1)
-          if (v > cell) cell = v
-        }
-      }
-      if (cell === NEG) continue
-      cur[e] = cell
-      if (firstCol < 0) firstCol = e
-    }
-
-    if (firstCol >= 0) {
-      d = firstCol
+    var result = scoreRow(t, bounds, ch, chSep, prev, d, end)
+    if (result.firstCol >= 0) {
+      d = result.firstCol
       p++
-      prev = cur
+      prev = result.scores
     } else if (chSep) {
       skipped++
     } else {
@@ -144,9 +146,9 @@ function fuzzyMatch(target, query, options) {
   }
 
   if (!prev) return "unmatched"
-  var best = NEG
+  var best = -Infinity
   for (var k = 0; k < prev.length; k++) if (prev[k] > best) best = prev[k]
-  if (best === NEG) return "unmatched"
+  if (best === -Infinity) return "unmatched"
   return { score: best, skipped: skipped }
 }
 
@@ -182,7 +184,7 @@ function searchTermMatch(terms, query, frecency, openedAtMs, nowMs) {
   var none = { kind: "none", count: 0 }
   if (!Array.isArray(terms) || terms.length === 0) return none
   if (!(Number(frecency) > 1)) return none
-  if (typeof openedAtMs !== "number" || !isFinite(openedAtMs)) return none
+  if (!Number.isFinite(openedAtMs)) return none
   if (nowMs - openedAtMs > SEARCH_TERM_WINDOW_MS) return none
   var q = String(query || "").toLowerCase()
   if (!q) return none
@@ -272,9 +274,28 @@ function buildRecord(candidate, query, options) {
 
   if (opts.fleaHits) return fleaRecord(record, opts.fleaHits[c.id], frecency, nowMs)
 
-  // Every field is folded as the query is (transliterate), the way the
-  // helper receives them (FleaSearch.entries), so both match the same rows.
-  function fold(value) { return transliterate(String(value || "")) }
+  matchTextFields(record, tq, literalDots)
+  record.searchTerm = searchTermMatch(c.searchTerms, q, frecency, c.openedAt, nowMs)
+
+  // The length of the query as matched, as the helper counts it.
+  var len = tq.length
+  record.textMatched = record.alias !== "unmatched"
+    || passesThreshold(record.title, len, sensitivity)
+    || record.alternates.some(function(m) { return passesThreshold(m, len, sensitivity) })
+    || passesThreshold(record.subtitle, len, sensitivity)
+    || record.keywords.some(function(m) { return passesThreshold(m, len, sensitivity) })
+  record.isMatching = !!c.alwaysMatching || record.textMatched
+  return record
+}
+
+// Every field is folded as the query is (transliterate), the way the
+// helper receives them (FleaSearch.entries), so both match the same rows.
+function fold(value) { return transliterate(String(value || "")) }
+
+function matchTextFields(record, tq, literalDots) {
+  var c = record.candidate
+  var options = { literalQueryDots: literalDots }
+  function match(text) { return fuzzyMatch(text, tq, options) }
   var folded = fold(c.title)
   var title = folded
   // For a query that starts with "/", the title's first "/" becomes a space,
@@ -287,17 +308,17 @@ function buildRecord(candidate, query, options) {
   if (tq.charAt(0) === "/" && lower(folded) !== tq) title = title.replace("/", " ")
   var titleLower = lower(title)
   var alternates = Array.isArray(c.alternateTitles) ? c.alternateTitles.map(fold) : []
-  record.title = fuzzyMatch(title, tq, { literalQueryDots: literalDots })
+  record.title = match(title)
   if (record.title === "exact") record.titleMatch = "exact"
   else if (titleLower.indexOf(tq) === 0 || alternates.some(function(a) { return lower(a).indexOf(tq) === 0 }))
     record.titleMatch = "prefix"
   record.titleScore = matchScore(record.title)
 
-  record.alternates = alternates.map(function(a) { return fuzzyMatch(a, tq, { literalQueryDots: literalDots }) })
+  record.alternates = alternates.map(match)
 
   var subtitle = fold(c.subtitle)
   if (subtitle && subtitle.toLowerCase() !== folded.toLowerCase()) {
-    record.subtitle = fuzzyMatch(subtitle, tq, { literalQueryDots: literalDots })
+    record.subtitle = match(subtitle)
     record.subtitleExact = record.subtitle === "exact"
     record.subtitleScore = matchScore(record.subtitle)
   }
@@ -308,10 +329,12 @@ function buildRecord(candidate, query, options) {
     keywords.push(subtitle + " " + folded)
   }
   if (c.bundleId && tq.indexOf(".") !== -1) keywords.push(fold(c.bundleId))
-  record.keywords = keywords.map(function(k) { return fuzzyMatch(k, tq, { literalQueryDots: literalDots }) })
+  record.keywords = keywords.map(match)
 
-  record.searchTerm = searchTermMatch(c.searchTerms, q, frecency, c.openedAt, nowMs)
+  adjustTitleScore(record, title, tq)
+}
 
+function adjustTitleScore(record, title, tq) {
   if (tq.length >= 3 && !/\s/.test(tq)) {
     if (record.title !== "exact" && wholeWordIn(title, tq)) {
       var floor = 4 + (tq.length - 1) * 2 + 0.5
@@ -327,16 +350,6 @@ function buildRecord(candidate, query, options) {
       }
     }
   }
-
-  // The length of the query as matched, as the helper counts it.
-  var len = tq.length
-  record.textMatched = record.alias !== "unmatched"
-    || passesThreshold(record.title, len, sensitivity)
-    || record.alternates.some(function(m) { return passesThreshold(m, len, sensitivity) })
-    || passesThreshold(record.subtitle, len, sensitivity)
-    || record.keywords.some(function(m) { return passesThreshold(m, len, sensitivity) })
-  record.isMatching = !!c.alwaysMatching || record.textMatched
-  return record
 }
 
 
@@ -400,23 +413,16 @@ function overboundsCount(r) {
   return r.searchTerm.kind === "overbounds" ? r.searchTerm.count : 0
 }
 
-function compareMatched(a, b, ctx) {
-  var context = ctx || {}
-  var aExactAlias = a.alias === "exact", bExactAlias = b.alias === "exact"
-  if (aExactAlias !== bExactAlias) return aExactAlias ? -1 : 1
-
-  var aTermExact = a.searchTerm.kind === "exact", bTermExact = b.searchTerm.kind === "exact"
-  if (context.hasExactTitle && context.hasExactSearchTerm) {
-    if (aTermExact !== bTermExact) return aTermExact ? -1 : 1
-    if (aTermExact && bTermExact && a.frecency !== b.frecency) return b.frecency - a.frecency
-  }
-
+function compareBoosted(a, b) {
   if (a.isBoostedSearchTerm !== b.isBoostedSearchTerm) {
     var boosted = a.isBoostedSearchTerm ? a : b
     var other = a.isBoostedSearchTerm ? b : a
     if (!(other.frecency > 1 && other.frecency > boosted.frecency)) return a.isBoostedSearchTerm ? -1 : 1
   }
+  return 0
+}
 
+function compareContacts(a, b) {
   var aContact = a.typePriority === 0 && a.type === "contact"
   var bContact = b.typePriority === 0 && b.type === "contact"
   if (aContact !== bContact) {
@@ -426,31 +432,10 @@ function compareMatched(a, b, ctx) {
       || (hasStrongMatch(contact) && !hasStrongMatch(rival))
     if (!contactWins) return aContact ? 1 : -1
   }
+  return 0
+}
 
-  if (context.hasExactTitle) {
-    var aExactTitle = a.titleMatch === "exact", bExactTitle = b.titleMatch === "exact"
-    if (aExactTitle && bExactTitle) {
-      var classDiff = searchTermRank(b.searchTerm) - searchTermRank(a.searchTerm)
-      if (classDiff !== 0) return classDiff
-      if (a.frecency !== b.frecency) return b.frecency - a.frecency
-      return comparePlain(a, b)
-    }
-    if (aExactTitle !== bExactTitle) return aExactTitle ? -1 : 1
-  }
-
-  if (aTermExact !== bTermExact) return aTermExact ? -1 : 1
-  if (aTermExact && bTermExact) {
-    if (a.frecency !== b.frecency) return b.frecency - a.frecency
-    return comparePlain(a, b)
-  }
-
-  if (a.subtitleExact !== b.subtitleExact) return a.subtitleExact ? -1 : 1
-  if (a.subtitleExact && b.subtitleExact) {
-    if (a.frecency !== b.frecency) return b.frecency - a.frecency
-    if (a.titleScore !== b.titleScore) return b.titleScore - a.titleScore
-    return comparePlain(a, b)
-  }
-
+function comparePrefixes(a, b) {
   var aAliasPrefix = a.alias === "prefix", bAliasPrefix = b.alias === "prefix"
   if (aAliasPrefix !== bAliasPrefix) return aAliasPrefix ? -1 : 1
   var aTermPrefix = a.searchTerm.kind === "prefix", bTermPrefix = b.searchTerm.kind === "prefix"
@@ -461,7 +446,10 @@ function compareMatched(a, b, ctx) {
 
   var ao = overboundsCount(a), bo = overboundsCount(b)
   if ((ao >= 3 || bo >= 3) && ao !== bo) return bo - ao
+  return 0
+}
 
+function compareScores(a, b) {
   var aBest = Math.max(a.titleScore, a.subtitleScore)
   var bBest = Math.max(b.titleScore, b.subtitleScore)
   if (aBest !== bBest) return bBest - aBest
@@ -478,6 +466,37 @@ function compareMatched(a, b, ctx) {
   var h = heuristic(a) - heuristic(b)
   if (h !== 0) return h
   return collate(a.candidate.title, b.candidate.title)
+}
+
+function comparePromotions(a, b, context, term) {
+  var alias = Number(b.alias === "exact") - Number(a.alias === "exact")
+  if (alias) return alias
+
+  if (context.hasExactTitle && context.hasExactSearchTerm) {
+    if (term) return term
+    if (a.searchTerm.kind === "exact" && a.frecency !== b.frecency) return b.frecency - a.frecency
+  }
+  return compareBoosted(a, b) || compareContacts(a, b)
+}
+
+function compareMatched(a, b, ctx) {
+  var context = ctx || {}
+  var term = Number(b.searchTerm.kind === "exact") - Number(a.searchTerm.kind === "exact")
+  var promotion = comparePromotions(a, b, context, term)
+  if (promotion) return promotion
+  if (context.hasExactTitle) {
+    var title = Number(b.titleMatch === "exact") - Number(a.titleMatch === "exact")
+    if (title) return title
+    if (a.titleMatch === "exact")
+      return searchTermRank(b.searchTerm) - searchTermRank(a.searchTerm) || comparePlain(a, b)
+  }
+  if (term) return term
+  if (a.searchTerm.kind === "exact") return comparePlain(a, b)
+
+  if (a.subtitleExact !== b.subtitleExact) return a.subtitleExact ? -1 : 1
+  if (a.subtitleExact)
+    return b.frecency - a.frecency || b.titleScore - a.titleScore || comparePlain(a, b)
+  return comparePrefixes(a, b) || compareScores(a, b)
 }
 
 function sign(x) {

@@ -531,35 +531,10 @@ lives in `core/`, I/O in `services/`, and the launcher UI in `ui/`. `Menu.qml` r
 `foamy-menu-search ssh-hosts` (`search/src/ssh_hosts.rs`) and connects with
 `bin/foamy-ssh-connect`.
 
-`tests/runtime.py` exercises the stock adapter. `tests/launcher.py` exercises
-the new launcher, action panel, calculator, Apps grid, scopes (a fake
-`~/.ssh/config` read by the bundled helper, a user scope file, one whose
-command fails, Enter through a stubbed `omarchy-launch-tui`), keyboard navigation, theme/width layouts,
-route handoffs, and the rates and suggestion fetches against a local HTTPS
-server in an isolated offscreen shell with stub commands. It runs the
-dark layout in English and the light layout in Norwegian. The light run also
-runs the fetch, command scope and paste probes and checks that no fetch put
-its URL on curl's command line, and it moves `XDG_CONFIG_HOME` away from
-`~/.config`: the settings must still come from `~/.config/omarchy/shell.json`.
-A last dark run uses foamy-kit's dim-red theme (its red reads 2.70:1 on the
-background): the error texts and the destructive label must still read at
-4.5:1. Every run checks that the stores it saved are owner-only. `preview.png` is
-`root.png` from the English dark run of
-`python3 -I tests/launcher.py --shots DIR`. `tests/app-focuser.py` runs the
-app focuser against a fake `hyprctl`: quick repeated opens each focus the
-open window, focus waits until the launcher's layer is gone, and a lookup
-that fails (bad output, an error, a hung `hyprctl`) launches the app once.
-`tests/json-store.py` runs the store that holds favorites, aliases, ranking
-and calculator history against real files: a new file, unusable ones and
-one from a newer build (left as they are, and new stores once removed), one
-without a part, a save just before the store goes, a file another program
-replaced, empties to save in place, or removes, and an unusable file fixed
-in place.
-It then starts the backend over an unusable calculator.json and a
-settings.json without its general settings and with a command entry edited
-to null, saves the zoom, an alias and a favorite, and checks that long
-searches are not saved; last it replaces calculator.json with a history
-that holds a null entry and deletes the calculation after it.
+[tests/suite.sh](tests/suite.sh) runs the stock adapter, launcher and store tests.
+Capture the real launcher with `python3 -I tests/launcher.py --shots DIR`.
+The English dark run produces `root.png` for the plugin preview.
+
 The tests use the foamy-kit harness (`FOAMY_KIT`, default `~/GitHub/Personal/foamy-kit`).
 They use the installed Omarchy shell by default. Set `OMARCHY_TEST_ROOT` to
 a package root containing `shell/`, or `FOAMY_HOST_45` or `FOAMY_HOST_46`
