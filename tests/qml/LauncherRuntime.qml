@@ -1976,7 +1976,7 @@ ShellRoot {
         }
         test.check(rejected && !menu.opened, "invalid payload fails without opening")
         if (!test.probes)
-          test.stage = 98
+          test.stage = 97
         break
       case 88:
         const savedQueryId = "scope-item:duckduckgo:pasta"
@@ -2107,9 +2107,75 @@ ShellRoot {
         if (test.waitFor(updated?.items[0] === "new pasta one"))
           break
         test.check(updated.query === "pasta", "the same query recovers with suggestions from the edited provider")
-        test.stage = 98
+        break
+      case 97:
+        menu.open('{"menu":"root"}')
+        view.popToRoot()
+        view.setQuery("")
         break
       case 98:
+        if (test.waitFor(view.shown && launcher.opened))
+          break
+        // Numpad keys carry Qt.KeypadModifier; AltGr carries Qt.GroupSwitchModifier.
+        ev.keyClick(Qt.Key_1, Qt.KeypadModifier, -1)
+        ev.keyClick(Qt.Key_Plus, Qt.KeypadModifier, -1)
+        ev.keyClick(Qt.Key_2, Qt.KeypadModifier, -1)
+        view.handleKey({
+          key: Qt.Key_At,
+          modifiers: Qt.GroupSwitchModifier,
+          text: "@"
+        })
+        // Command modifier chords must not type into the search bar.
+        view.handleKey({
+          key: Qt.Key_5,
+          modifiers: Qt.AltModifier | Qt.KeypadModifier,
+          text: "5"
+        })
+        view.handleKey({
+          key: Qt.Key_5,
+          modifiers: Qt.MetaModifier | Qt.KeypadModifier,
+          text: "5"
+        })
+        view.handleKey({
+          key: Qt.Key_Slash,
+          modifiers: Qt.ControlModifier | Qt.KeypadModifier,
+          text: "/"
+        })
+        test.check(view.query === "1+2@", "numpad and AltGr type into the search bar while command chords are ignored: " + JSON.stringify(view.query))
+        view.setQuery("")
+        ev.keyClick(Qt.Key_P, Qt.ControlModifier, -1)
+        var popupFilter = test.findItem(function (node) {
+          return node.visibleActions !== undefined && node.placeholder === test.said("Filter…", "Filtrer…")
+        })
+        test.check(!!popupFilter, "filter popup is open for numpad typing")
+        if (popupFilter) {
+          ev.keyClick(Qt.Key_5, Qt.KeypadModifier, -1)
+          ev.keyClick(Qt.Key_Minus, Qt.KeypadModifier, -1)
+          view.handleKey({
+            key: Qt.Key_At,
+            modifiers: Qt.GroupSwitchModifier,
+            text: "@"
+          })
+          view.handleKey({
+            key: Qt.Key_5,
+            modifiers: Qt.AltModifier | Qt.KeypadModifier,
+            text: "5"
+          })
+          view.handleKey({
+            key: Qt.Key_5,
+            modifiers: Qt.MetaModifier,
+            text: "5"
+          })
+          view.handleKey({
+            key: Qt.Key_5,
+            modifiers: Qt.ControlModifier | Qt.KeypadModifier,
+            text: "5"
+          })
+          test.check(popupFilter.filter === "5-@" && view.query === "", "numpad and AltGr type into popup filters while command chords are ignored: filter " + JSON.stringify(popupFilter.filter) + ", query " + JSON.stringify(view.query))
+        }
+        ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+        break
+      case 99:
         console.log("FOAMY RESULT " + test.checks + " checks")
         console.log("FOAMY DONE")
         Qt.quit()
